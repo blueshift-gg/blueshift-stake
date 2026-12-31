@@ -8,7 +8,10 @@ import {
   Lockup,
   PublicKey,
   StakeProgram,
-  Transaction,
+  TransactionMessage,
+  VersionedTransaction,
+  type Blockhash,
+  type TransactionInstruction,
 } from "@solana/web3.js";
 import { encodeBase64 } from "@/utils/solana";
 import messages from "../../../../../messages/en/core.json";
@@ -94,10 +97,53 @@ vi.mock("@/utils/trpc", () => ({
 
 import StakeWidget from "../StakeWidget";
 
-const RECENT_BLOCKHASH =
-  "11111111111111111111111111111111" as NonNullable<
-    Transaction["recentBlockhash"]
-  >;
+const RECENT_BLOCKHASH = "11111111111111111111111111111111" as Blockhash;
+const SERVER_LAST_VALID_BLOCK_HEIGHT = 350_000_000;
+const FALLBACK_LAST_VALID_BLOCK_HEIGHT = 350_000_123n;
+
+async function buildV1WireBase64(params: {
+  payerKey: PublicKey;
+  instructions: TransactionInstruction[];
+  signers?: Keypair[];
+}): Promise<string> {
+  const message = new TransactionMessage({
+    payerKey: params.payerKey,
+    recentBlockhash: RECENT_BLOCKHASH,
+    instructions: params.instructions,
+    transactionConfig: {
+      computeUnitLimit: 100_000,
+      loadedAccountsDataSizeLimit: 524_288,
+    },
+  }).compileToV1Message();
+  const tx = new VersionedTransaction(message);
+  if (params.signers?.length) {
+    await tx.sign(params.signers, {
+      lastValidBlockHeight: BigInt(SERVER_LAST_VALID_BLOCK_HEIGHT),
+    });
+  }
+  return encodeBase64(tx.serialize());
+}
+
+async function verifyAllSignatures(tx: VersionedTransaction): Promise<boolean> {
+  const signerKeys = tx.message.staticAccountKeys.slice(
+    0,
+    tx.message.header.numRequiredSignatures
+  );
+  if (tx.signatures.length !== signerKeys.length) {
+    return false;
+  }
+  const messageBytes = tx.message.serialize();
+  for (let i = 0; i < signerKeys.length; i += 1) {
+    const signature = tx.signatures[i];
+    if (!signature || !signature.some((byte) => byte !== 0)) {
+      return false;
+    }
+    if (!(await signerKeys[i].verifySignature(signature, messageBytes))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function renderStakeWidget() {
   return render(
@@ -128,11 +174,11 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     sendRawTransaction = vi.fn().mockResolvedValue("5mockSignature123");
     getLatestBlockhash = vi.fn().mockResolvedValue({
       blockhash: RECENT_BLOCKHASH,
-      lastValidBlockHeight: 350_000_000n,
+      lastValidBlockHeight: FALLBACK_LAST_VALID_BLOCK_HEIGHT,
     });
     confirmTransaction = vi.fn().mockResolvedValue({ value: { err: null } });
-    signTransaction = vi.fn(async (tx: Transaction) => {
-      await tx.partialSign(user);
+    signTransaction = vi.fn(async (tx: VersionedTransaction) => {
+      await tx.sign([user]);
       return tx;
     });
 
@@ -175,37 +221,33 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     mockPoolUseQuery.mockReturnValue({ data: undefined });
   });
 
-  it("decodes, signs, serializes, sends, and confirms stake transactions at finalized commitment", async () => {
+  it("decodes, signs, serializes, sends, and confirms txv1 stake transactions using server lifetime metadata", async () => {
     const newStake = await Keypair.generate();
-    const tx = new Transaction();
-    tx.add(
-      StakeProgram.createAccount({
-        fromPubkey: user.publicKey,
-        stakePubkey: newStake.publicKey,
-        authorized: new Authorized(user.publicKey, user.publicKey),
-        lockup: new Lockup(0, 0, user.publicKey),
-        lamports: 1_500_000_000,
-      })
-    );
-    tx.add(
-      StakeProgram.delegate({
-        stakePubkey: newStake.publicKey,
-        authorizedPubkey: user.publicKey,
-        votePubkey: validatorVote.publicKey,
-      })
-    );
-    tx.recentBlockhash = RECENT_BLOCKHASH;
-    tx.lastValidBlockHeight = 350_000_000;
-    tx.feePayer = user.publicKey;
-    await tx.partialSign(newStake);
-    const wireBase64 = encodeBase64(
-      await tx.serialize({ requireAllSignatures: false })
-    );
+    const wireBase64 = await buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: [
+        ...StakeProgram.createAccount({
+          fromPubkey: user.publicKey,
+          stakePubkey: newStake.publicKey,
+          authorized: new Authorized(user.publicKey, user.publicKey),
+          lockup: new Lockup(0, 0, user.publicKey),
+          lamports: 1_500_000_000,
+        }).instructions,
+        ...StakeProgram.delegate({
+          stakePubkey: newStake.publicKey,
+          authorizedPubkey: user.publicKey,
+          votePubkey: validatorVote.publicKey,
+        }).instructions,
+      ],
+      signers: [newStake],
+    });
 
     mockPrepareStakeMutateAsync.mockResolvedValue({
       success: true,
       transaction: wireBase64,
       stakeAccount: newStake.publicKey.toBase58(),
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
     });
 
     renderStakeWidget();
@@ -225,9 +267,11 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       amount: 1.5,
     });
     expect(signTransaction).toHaveBeenCalledTimes(1);
-    const passedTx = signTransaction.mock.calls[0][0] as Transaction;
-    expect(passedTx).toBeInstanceOf(Transaction);
-    expect(await passedTx.verifySignatures()).toBe(true);
+    const passedTx = signTransaction.mock.calls[0][0] as VersionedTransaction;
+    expect(passedTx).toBeInstanceOf(VersionedTransaction);
+    expect(passedTx.version).toBe(1);
+    expect(passedTx.serialize()[0]).toBe(0x81);
+    expect(await verifyAllSignatures(passedTx)).toBe(true);
 
     expect(sendRawTransaction).toHaveBeenCalledWith(
       expect.any(Uint8Array),
@@ -236,12 +280,12 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
         preflightCommitment: "finalized",
       })
     );
-    expect(getLatestBlockhash).toHaveBeenCalledWith("finalized");
+    expect(getLatestBlockhash).not.toHaveBeenCalled();
     expect(confirmTransaction).toHaveBeenCalledWith(
       {
         signature: "5mockSignature123",
         blockhash: RECENT_BLOCKHASH,
-        lastValidBlockHeight: 350_000_000n,
+        lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
       },
       "finalized"
     );
@@ -259,7 +303,7 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     });
   });
 
-  it("handles deactivate and withdraw flows on the Unstake tab", async () => {
+  it("handles withdraw flow and falls back to getLatestBlockhash when server omits lifetime fields", async () => {
     mockPoolUseQuery.mockReturnValue({
       data: {
         address: stakeA.toBase58(),
@@ -276,19 +320,15 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       },
     });
 
-    const withdrawTx = new Transaction().add(
-      StakeProgram.withdraw({
+    const withdrawBase64 = await buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.withdraw({
         stakePubkey: stakeA,
         authorizedPubkey: user.publicKey,
         toPubkey: user.publicKey,
         lamports: 3_000_000_000,
-      })
-    );
-    withdrawTx.recentBlockhash = RECENT_BLOCKHASH;
-    withdrawTx.feePayer = user.publicKey;
-    const withdrawBase64 = encodeBase64(
-      await withdrawTx.serialize({ requireAllSignatures: false })
-    );
+      }).instructions,
+    });
 
     mockPrepareWithdrawMutateAsync.mockResolvedValue({
       success: true,
@@ -314,8 +354,13 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       skipPreflight: false,
       preflightCommitment: "finalized",
     });
+    expect(getLatestBlockhash).toHaveBeenCalledWith("finalized");
     expect(confirmTransaction).toHaveBeenCalledWith(
-      expect.objectContaining({ signature: "5mockSignature123" }),
+      {
+        signature: "5mockSignature123",
+        blockhash: RECENT_BLOCKHASH,
+        lastValidBlockHeight: FALLBACK_LAST_VALID_BLOCK_HEIGHT,
+      },
       "finalized"
     );
     expect(mockPoolInvalidate).toHaveBeenCalledWith({
@@ -324,22 +369,20 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
   });
 
   it("handles merge flow and displays errors when preparation fails", async () => {
-    const mergeTx = new Transaction().add(
-      StakeProgram.merge({
+    const mergeBase64 = await buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.merge({
         stakePubkey: stakeB,
         authorizedPubkey: user.publicKey,
         sourceStakePubKey: stakeA,
-      })
-    );
-    mergeTx.recentBlockhash = RECENT_BLOCKHASH;
-    mergeTx.feePayer = user.publicKey;
-    const mergeBase64 = encodeBase64(
-      await mergeTx.serialize({ requireAllSignatures: false })
-    );
+      }).instructions,
+    });
 
     mockPrepareMergeMutateAsync.mockResolvedValueOnce({
       success: true,
       transaction: mergeBase64,
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
     });
 
     renderStakeWidget();
@@ -363,8 +406,13 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       sourceStakeAddress: stakeA.toBase58(),
       destinationStakeAddress: stakeB.toBase58(),
     });
+    expect(getLatestBlockhash).not.toHaveBeenCalled();
     expect(confirmTransaction).toHaveBeenCalledWith(
-      expect.objectContaining({ signature: "5mockSignature123" }),
+      {
+        signature: "5mockSignature123",
+        blockhash: RECENT_BLOCKHASH,
+        lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+      },
       "finalized"
     );
 
@@ -386,5 +434,40 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
         screen.getByText("Stake accounts cannot be merged right now.")
       ).toBeInTheDocument();
     });
+  });
+
+  it("surfaces wallet errors when the connected wallet does not support transaction version 1", async () => {
+    const newStake = await Keypair.generate();
+    const wireBase64 = await buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.delegate({
+        stakePubkey: newStake.publicKey,
+        authorizedPubkey: user.publicKey,
+        votePubkey: validatorVote.publicKey,
+      }).instructions,
+    });
+
+    mockPrepareStakeMutateAsync.mockResolvedValueOnce({
+      success: true,
+      transaction: wireBase64,
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+    });
+    signTransaction.mockRejectedValueOnce(
+      new Error("The wallet does not support transaction version 1.")
+    );
+
+    renderStakeWidget();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), {
+      target: { value: "1.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Stake SOL/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("The wallet does not support transaction version 1.")
+      ).toBeInTheDocument();
+    });
+    expect(sendRawTransaction).not.toHaveBeenCalled();
   });
 });

@@ -11,7 +11,7 @@ import {
   isValidSolAmount,
 } from "@/utils/solana";
 import { trpc } from "@/utils/trpc";
-import { Transaction } from "@solana/web3.js";
+import { VersionedTransaction, type Blockhash } from "@solana/web3.js";
 import {
   formatAmountInput,
   formatNumber,
@@ -147,8 +147,11 @@ export default function StakeWidget() {
     trpc.stake.prepareMergeStakeTransaction.useMutation();
 
   const sendSignedTransaction = useCallback(
-    async (signedTransaction: Transaction) => {
-      const serializedTransaction = await signedTransaction.serialize();
+    async (
+      signedTransaction: VersionedTransaction,
+      lifetime?: { blockhash?: string; lastValidBlockHeight?: number }
+    ) => {
+      const serializedTransaction = signedTransaction.serialize();
       const signature = await connection.sendRawTransaction(
         serializedTransaction,
         {
@@ -158,11 +161,12 @@ export default function StakeWidget() {
       );
 
       const blockhashInfo =
-        signedTransaction.recentBlockhash &&
-        signedTransaction.lastValidBlockHeight !== undefined
+        lifetime?.blockhash &&
+        lifetime.lastValidBlockHeight !== undefined &&
+        signedTransaction.message.recentBlockhash === lifetime.blockhash
           ? {
-              blockhash: signedTransaction.recentBlockhash,
-              lastValidBlockHeight: signedTransaction.lastValidBlockHeight,
+              blockhash: lifetime.blockhash as Blockhash,
+              lastValidBlockHeight: lifetime.lastValidBlockHeight,
             }
           : await connection.getLatestBlockhash("finalized");
 
@@ -283,12 +287,15 @@ export default function StakeWidget() {
         return;
       }
 
-      const transaction = Transaction.from(
+      const transaction = VersionedTransaction.deserialize(
         decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
-      const signature = await sendSignedTransaction(signedTransaction);
+      const signature = await sendSignedTransaction(signedTransaction, {
+        blockhash: preparation.blockhash,
+        lastValidBlockHeight: preparation.lastValidBlockHeight,
+      });
       const explorerUrl = buildExplorerUrl(signature);
 
       setTransactionStatus({
@@ -373,12 +380,15 @@ export default function StakeWidget() {
         return;
       }
 
-      const transaction = Transaction.from(
+      const transaction = VersionedTransaction.deserialize(
         decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
-      const signature = await sendSignedTransaction(signedTransaction);
+      const signature = await sendSignedTransaction(signedTransaction, {
+        blockhash: preparation.blockhash,
+        lastValidBlockHeight: preparation.lastValidBlockHeight,
+      });
       const explorerUrl = buildExplorerUrl(signature);
 
       setTransactionStatus({
@@ -449,12 +459,15 @@ export default function StakeWidget() {
         return;
       }
 
-      const transaction = Transaction.from(
+      const transaction = VersionedTransaction.deserialize(
         decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
-      const signature = await sendSignedTransaction(signedTransaction);
+      const signature = await sendSignedTransaction(signedTransaction, {
+        blockhash: preparation.blockhash,
+        lastValidBlockHeight: preparation.lastValidBlockHeight,
+      });
       const explorerUrl = buildExplorerUrl(signature);
 
       setTransactionStatus({
@@ -517,12 +530,15 @@ export default function StakeWidget() {
         return;
       }
 
-      const transaction = Transaction.from(
+      const transaction = VersionedTransaction.deserialize(
         decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
-      const signature = await sendSignedTransaction(signedTransaction);
+      const signature = await sendSignedTransaction(signedTransaction, {
+        blockhash: preparation.blockhash,
+        lastValidBlockHeight: preparation.lastValidBlockHeight,
+      });
       const explorerUrl = buildExplorerUrl(signature);
 
       setTransactionStatus({

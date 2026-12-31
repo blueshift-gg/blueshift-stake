@@ -6,8 +6,12 @@ import {
   PublicKey,
   StakeAccount,
   StakeProgram,
-  Transaction,
+  TransactionMessage,
+  VersionedTransaction,
+  type Blockhash,
   type StakeAccountMeta,
+  type TransactionInstruction,
+  type V1TransactionConfig,
 } from "@solana/web3.js";
 import {
   computeStakeActivation,
@@ -25,6 +29,19 @@ import {
 
 const WRAPPED_SOL_MINT_ADDRESS = "So11111111111111111111111111111111111111112";
 const WRAPPED_SOL_PRICE_ENDPOINT = `https://lite-api.jup.ag/price/v3?ids=${WRAPPED_SOL_MINT_ADDRESS}`;
+
+export const DEFAULT_V1_COMPUTE_UNIT_LIMIT = 100_000;
+export const DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 524_288; // 512 KiB (16 x 32 KiB pages; Core BPF Stake ELF + sysvars is ~233 KiB)
+
+const V1_MIN_COMPUTE_UNIT_LIMIT = 50_000;
+const V1_MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
+const V1_ACCOUNT_DATA_PAGE_BYTES = 32_768;
+const V1_SIMULATION_PROBE_CONFIG: V1TransactionConfig = {
+  computeUnitLimit: 400_000,
+  loadedAccountsDataSizeLimit: 1_048_576,
+};
+const SIMULATION_PLACEHOLDER_BLOCKHASH =
+  "11111111111111111111111111111111" as Blockhash;
 
 export interface StakePoolInfo {
   address: string;
@@ -52,7 +69,13 @@ export interface StakeAccountSummary {
 }
 
 export type PreparedTransactionResult =
-  | { success: true; transaction: string; stakeAccount?: string }
+  | {
+      success: true;
+      transaction: string;
+      stakeAccount?: string;
+      blockhash: string;
+      lastValidBlockHeight: number;
+    }
   | { success: false; error: string };
 
 export class ServerStakingService {
@@ -285,41 +308,30 @@ export class ServerStakingService {
       }
 
       const stakeAccount = await Keypair.generate();
-      const transaction = new Transaction();
-
-      transaction.add(
-        StakeProgram.createAccount({
+      const instructions = [
+        ...StakeProgram.createAccount({
           fromPubkey: userPublicKey,
           stakePubkey: stakeAccount.publicKey,
           authorized: new Authorized(userPublicKey, userPublicKey),
           lockup: new Lockup(0, 0, userPublicKey),
           lamports: amountLamports,
-        })
-      );
-
-      transaction.add(
-        StakeProgram.delegate({
+        }).instructions,
+        ...StakeProgram.delegate({
           stakePubkey: stakeAccount.publicKey,
           authorizedPubkey: userPublicKey,
           votePubkey: this.validatorVoteAccount,
-        })
-      );
+        }).instructions,
+      ];
 
-      const { blockhash, lastValidBlockHeight } =
-        await this.connection.getLatestBlockhash("finalized");
-      transaction.recentBlockhash = blockhash;
-      transaction.lastValidBlockHeight = Number(lastValidBlockHeight);
-      transaction.feePayer = userPublicKey;
-
-      await transaction.partialSign(stakeAccount);
-
-      const serialized = await transaction.serialize({
-        requireAllSignatures: false,
+      const prepared = await this.buildV1Transaction({
+        payerKey: userPublicKey,
+        instructions,
+        signers: [stakeAccount],
       });
 
       return {
         success: true,
-        transaction: encodeBase64(serialized),
+        ...prepared,
         stakeAccount: stakeAccount.publicKey.toBase58(),
       };
     } catch (error) {
@@ -390,14 +402,14 @@ export class ServerStakingService {
         stakeToRemainLamports = 0;
       }
 
-      const transaction = new Transaction();
+      const instructions: TransactionInstruction[] = [];
       let splitStakeAccount: Keypair | undefined;
 
       if (stakeToRemainLamports > 0) {
         splitStakeAccount = await Keypair.generate();
 
-        transaction.add(
-          StakeProgram.split(
+        instructions.push(
+          ...StakeProgram.split(
             {
               stakePubkey: stakeAccountPubkey,
               authorizedPubkey: userPublicKey,
@@ -405,34 +417,26 @@ export class ServerStakingService {
               lamports: stakeToRemainLamports,
             },
             rentExemptReserveLamports
-          )
+          ).instructions
         );
       }
 
-      transaction.add(
-        StakeProgram.deactivate({
+      instructions.push(
+        ...StakeProgram.deactivate({
           stakePubkey: stakeAccountPubkey,
           authorizedPubkey: userPublicKey,
-        })
+        }).instructions
       );
 
-      const { blockhash, lastValidBlockHeight } =
-        await this.connection.getLatestBlockhash("finalized");
-      transaction.recentBlockhash = blockhash;
-      transaction.lastValidBlockHeight = Number(lastValidBlockHeight);
-      transaction.feePayer = userPublicKey;
-
-      if (splitStakeAccount) {
-        await transaction.partialSign(splitStakeAccount);
-      }
-
-      const serialized = await transaction.serialize({
-        requireAllSignatures: false,
+      const prepared = await this.buildV1Transaction({
+        payerKey: userPublicKey,
+        instructions,
+        signers: splitStakeAccount ? [splitStakeAccount] : undefined,
       });
 
       return {
         success: true,
-        transaction: encodeBase64(serialized),
+        ...prepared,
       };
     } catch (error) {
       console.error("Error preparing deactivate stake transaction:", error);
@@ -493,29 +497,23 @@ export class ServerStakingService {
             )
           : this.toLamportsNumber(activation.inactive);
 
-      const transaction = new Transaction();
-      transaction.add(
-        StakeProgram.withdraw({
+      const instructions = [
+        ...StakeProgram.withdraw({
           stakePubkey: stakeAccountPubkey,
           authorizedPubkey: userPublicKey,
           toPubkey: userPublicKey,
           lamports: withdrawableLamports,
-        })
-      );
+        }).instructions,
+      ];
 
-      const { blockhash, lastValidBlockHeight } =
-        await this.connection.getLatestBlockhash("finalized");
-      transaction.recentBlockhash = blockhash;
-      transaction.lastValidBlockHeight = Number(lastValidBlockHeight);
-      transaction.feePayer = userPublicKey;
-
-      const serialized = await transaction.serialize({
-        requireAllSignatures: false,
+      const prepared = await this.buildV1Transaction({
+        payerKey: userPublicKey,
+        instructions,
       });
 
       return {
         success: true,
-        transaction: encodeBase64(serialized),
+        ...prepared,
       };
     } catch (error) {
       console.error("Error preparing withdraw stake transaction:", error);
@@ -552,28 +550,22 @@ export class ServerStakingService {
         };
       }
 
-      const transaction = new Transaction();
-      transaction.add(
-        StakeProgram.merge({
+      const instructions = [
+        ...StakeProgram.merge({
           stakePubkey: destinationAccount,
           authorizedPubkey: userPublicKey,
           sourceStakePubKey: sourceAccount,
-        })
-      );
+        }).instructions,
+      ];
 
-      const { blockhash, lastValidBlockHeight } =
-        await this.connection.getLatestBlockhash("finalized");
-      transaction.recentBlockhash = blockhash;
-      transaction.lastValidBlockHeight = Number(lastValidBlockHeight);
-      transaction.feePayer = userPublicKey;
-
-      const serialized = await transaction.serialize({
-        requireAllSignatures: false,
+      const prepared = await this.buildV1Transaction({
+        payerKey: userPublicKey,
+        instructions,
       });
 
       return {
         success: true,
-        transaction: encodeBase64(serialized),
+        ...prepared,
       };
     } catch (error) {
       console.error("Error preparing merge stake transaction:", error);
@@ -585,6 +577,113 @@ export class ServerStakingService {
             : "Failed to prepare merge transaction",
       };
     }
+  }
+
+  private async resolveV1TransactionConfig(
+    payerKey: PublicKey,
+    instructions: TransactionInstruction[]
+  ): Promise<V1TransactionConfig> {
+    const fallback: V1TransactionConfig = {
+      computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+      loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+    };
+
+    if (typeof this.connection.simulateTransaction !== "function") {
+      return fallback;
+    }
+
+    try {
+      const probeMessage = new TransactionMessage({
+        payerKey,
+        recentBlockhash: SIMULATION_PLACEHOLDER_BLOCKHASH,
+        instructions,
+        transactionConfig: V1_SIMULATION_PROBE_CONFIG,
+      }).compileToV1Message();
+      const probeTransaction = new VersionedTransaction(probeMessage);
+
+      const simulation = await this.connection.simulateTransaction(
+        probeTransaction,
+        {
+          sigVerify: false,
+          replaceRecentBlockhash: true,
+        }
+      );
+
+      if (simulation.value.err !== null) {
+        return fallback;
+      }
+
+      const computeUnitLimit =
+        simulation.value.unitsConsumed != null &&
+        simulation.value.unitsConsumed > 0n
+          ? Math.min(
+              V1_MAX_COMPUTE_UNIT_LIMIT,
+              Math.max(
+                V1_MIN_COMPUTE_UNIT_LIMIT,
+                Math.ceil(Number(simulation.value.unitsConsumed) * 1.5)
+              )
+            )
+          : DEFAULT_V1_COMPUTE_UNIT_LIMIT;
+
+      const loadedAccountsDataSizeLimit =
+        typeof simulation.value.loadedAccountsDataSize === "number" &&
+        simulation.value.loadedAccountsDataSize > 0
+          ? Math.ceil(
+              (simulation.value.loadedAccountsDataSize +
+                V1_ACCOUNT_DATA_PAGE_BYTES) /
+                V1_ACCOUNT_DATA_PAGE_BYTES
+            ) * V1_ACCOUNT_DATA_PAGE_BYTES
+          : DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT;
+
+      return {
+        computeUnitLimit,
+        loadedAccountsDataSizeLimit,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  private async buildV1Transaction(params: {
+    payerKey: PublicKey;
+    instructions: TransactionInstruction[];
+    signers?: Keypair[];
+    transactionConfig?: V1TransactionConfig;
+  }): Promise<{
+    transaction: string;
+    blockhash: string;
+    lastValidBlockHeight: number;
+  }> {
+    const [{ blockhash, lastValidBlockHeight }, transactionConfig] =
+      await Promise.all([
+        this.connection.getLatestBlockhash("finalized"),
+        params.transactionConfig
+          ? Promise.resolve(params.transactionConfig)
+          : this.resolveV1TransactionConfig(
+              params.payerKey,
+              params.instructions
+            ),
+      ]);
+
+    const message = new TransactionMessage({
+      payerKey: params.payerKey,
+      recentBlockhash: blockhash,
+      instructions: params.instructions,
+      transactionConfig,
+    }).compileToV1Message();
+    const transaction = new VersionedTransaction(message);
+
+    if (params.signers && params.signers.length > 0) {
+      await transaction.sign(params.signers, {
+        lastValidBlockHeight: BigInt(lastValidBlockHeight),
+      });
+    }
+
+    return {
+      transaction: encodeBase64(transaction.serialize()),
+      blockhash,
+      lastValidBlockHeight: this.toLamportsNumber(lastValidBlockHeight),
+    };
   }
 
   private toLamportsNumber(value: bigint | number): number {
