@@ -2,7 +2,7 @@
 import CrosshairCorners from "@/components/Crosshair/CrosshairCorners";
 import classNames from "classnames";
 import { anticipate, motion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { useConnection, useWallet } from "@solana/wallet-adapter";
 import {
@@ -11,7 +11,11 @@ import {
   isValidSolAmount,
 } from "@/utils/solana";
 import { trpc } from "@/utils/trpc";
-import { VersionedTransaction, type Blockhash } from "@solana/web3.js";
+import {
+  TransactionExpiredBlockheightExceededError,
+  VersionedTransaction,
+  type Blockhash,
+} from "@solana/web3.js";
 import {
   formatAmountInput,
   formatNumber,
@@ -39,18 +43,29 @@ export default function StakeWidget() {
   );
   const [amount, setAmount] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
+  const inFlightRef = useRef(false);
+  const walletSessionRef = useRef(0);
   const clearTransactionStatus = useCallback(() => {
     setTransactionStatus({ type: null, message: "", link: undefined });
   }, [setTransactionStatus]);
 
   const t = useTranslations();
-  const { publicKey, sendTransaction, supportedTransactionVersions, connected } =
-    useWallet();
+  const {
+    publicKey,
+    signer,
+    sendTransaction,
+    supportedTransactionVersions,
+    connected,
+  } = useWallet();
   const { connection } = useConnection();
   const supportsV1Transactions =
     supportedTransactionVersions === null ||
     supportedTransactionVersions.has(1);
   const walletAddress = useMemo(() => publicKey?.toBase58() ?? "", [publicKey]);
+
+  useEffect(() => {
+    walletSessionRef.current += 1;
+  }, [connected, walletAddress]);
 
   const {
     data: balanceData,
@@ -164,6 +179,18 @@ export default function StakeWidget() {
       onSuccess: (explorerUrl: string) => void,
       fallbackError: string
     ) => {
+      if (inFlightRef.current) {
+        return;
+      }
+
+      if (connected && !signer) {
+        setTransactionStatus({
+          type: "error",
+          message: "Connected wallet account cannot sign transactions.",
+        });
+        return;
+      }
+
       if (!supportsV1Transactions) {
         setTransactionStatus({
           type: "error",
@@ -173,11 +200,18 @@ export default function StakeWidget() {
         return;
       }
 
+      const sessionId = walletSessionRef.current;
+      let submittedSignature: string | undefined;
+
+      inFlightRef.current = true;
       setIsProcessing(true);
       clearTransactionStatus();
 
       try {
         const preparation = await prepare();
+        if (walletSessionRef.current !== sessionId) {
+          return;
+        }
         if (!preparation.success) {
           setTransactionStatus({
             type: "error",
@@ -193,6 +227,7 @@ export default function StakeWidget() {
           skipPreflight: false,
           preflightCommitment: "finalized",
         });
+        submittedSignature = signature;
 
         const confirmation = await connection.confirmTransaction(
           {
@@ -202,6 +237,9 @@ export default function StakeWidget() {
           },
           "finalized"
         );
+        if (walletSessionRef.current !== sessionId) {
+          return;
+        }
         if (confirmation.value.err) {
           throw new Error(
             `Transaction failed on-chain: ${JSON.stringify(confirmation.value.err)}`
@@ -210,16 +248,35 @@ export default function StakeWidget() {
 
         onSuccess(buildExplorerUrl(signature));
       } catch (error) {
+        if (walletSessionRef.current !== sessionId) {
+          return;
+        }
+        const message =
+          submittedSignature &&
+          error instanceof TransactionExpiredBlockheightExceededError
+            ? "Transaction was submitted, but confirmation timed out. Check Solana Explorer before retrying."
+            : error instanceof Error
+              ? error.message
+              : "Unknown error occurred";
+
         setTransactionStatus({
           type: "error",
-          message:
-            error instanceof Error ? error.message : "Unknown error occurred",
+          message,
+          link: submittedSignature
+            ? {
+                href: buildExplorerUrl(submittedSignature),
+                label: "View on Solana Explorer",
+              }
+            : undefined,
         });
       } finally {
+        inFlightRef.current = false;
         setIsProcessing(false);
       }
     },
     [
+      connected,
+      signer,
       supportsV1Transactions,
       clearTransactionStatus,
       sendTransaction,

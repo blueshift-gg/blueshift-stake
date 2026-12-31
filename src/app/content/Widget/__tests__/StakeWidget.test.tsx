@@ -8,6 +8,7 @@ import {
   Lockup,
   PublicKey,
   StakeProgram,
+  TransactionExpiredBlockheightExceededError,
   TransactionMessage,
   VersionedTransaction,
   type Blockhash,
@@ -178,6 +179,7 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     // Omit signTransaction to prove signAndSendTransaction-only wallets work seamlessly
     mockUseWallet.mockReturnValue({
       publicKey: user.publicKey,
+      signer: {},
       sendTransaction,
       supportedTransactionVersions: new Set<string | number>(["legacy", 0, 1]),
       connected: true,
@@ -513,12 +515,133 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     expect(
       screen.queryByText("Stake transaction submitted.")
     ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /View on Solana Explorer/i })
+    ).toHaveAttribute("href", expect.stringContaining("/5mockSignature123"));
+    expect(mockBalanceInvalidate).not.toHaveBeenCalled();
+    expect(mockPoolsByAuthorityInvalidate).not.toHaveBeenCalled();
     expect(input.value).toBe("1.5");
+  });
+
+  it("shows timeout warning with Explorer link on TransactionExpiredBlockheightExceededError", async () => {
+    const newStake = await PublicKey.createWithSeed(
+      user.publicKey,
+      "stake:feedface0011223344556677",
+      StakeProgram.programId
+    );
+    const wireBase64 = buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.delegate({
+        stakePubkey: newStake,
+        authorizedPubkey: user.publicKey,
+        votePubkey: validatorVote.publicKey,
+      }).instructions,
+    });
+    mockPrepareStakeMutateAsync.mockResolvedValueOnce({
+      success: true,
+      transaction: wireBase64,
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+    });
+    confirmTransaction.mockRejectedValueOnce(
+      new TransactionExpiredBlockheightExceededError("5mockSignature123")
+    );
+
+    renderStakeWidget();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), {
+      target: { value: "1.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Stake SOL/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Transaction was submitted, but confirmation timed out. Check Solana Explorer before retrying."
+        )
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("link", { name: /View on Solana Explorer/i })
+    ).toHaveAttribute("href", expect.stringContaining("/5mockSignature123"));
+    expect(mockBalanceInvalidate).not.toHaveBeenCalled();
+  });
+
+  it("reports read-only wallet accounts without calling prepareStakeTransaction", async () => {
+    mockUseWallet.mockReturnValue({
+      publicKey: user.publicKey,
+      signer: null,
+      sendTransaction,
+      supportedTransactionVersions: new Set<string | number>(),
+      connected: true,
+      connecting: false,
+      disconnect: vi.fn(),
+    });
+
+    renderStakeWidget();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), {
+      target: { value: "1.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Stake SOL/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Connected wallet account cannot sign transactions.")
+      ).toBeInTheDocument();
+    });
+    expect(mockPrepareStakeMutateAsync).not.toHaveBeenCalled();
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("prevents duplicate submissions on synchronous double-click", async () => {
+    const newStake = await PublicKey.createWithSeed(
+      user.publicKey,
+      "stake:cafebabe0011223344556677",
+      StakeProgram.programId
+    );
+    const wireBase64 = buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.delegate({
+        stakePubkey: newStake,
+        authorizedPubkey: user.publicKey,
+        votePubkey: validatorVote.publicKey,
+      }).instructions,
+    });
+    let resolvePrepare!: (value: unknown) => void;
+    mockPrepareStakeMutateAsync.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePrepare = resolve;
+        })
+    );
+
+    renderStakeWidget();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), {
+      target: { value: "1.5" },
+    });
+    const button = screen.getByRole("button", { name: /Stake SOL/i });
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    resolvePrepare({
+      success: true,
+      transaction: wireBase64,
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Stake transaction submitted.")
+      ).toBeInTheDocument();
+    });
+    expect(mockPrepareStakeMutateAsync).toHaveBeenCalledTimes(1);
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
   });
 
   it("blocks txv1 preparation upfront when connected wallet does not advertise version 1", async () => {
     mockUseWallet.mockReturnValue({
       publicKey: user.publicKey,
+      signer: {},
       sendTransaction,
       supportedTransactionVersions: new Set<string | number>(["legacy", 0]),
       connected: true,

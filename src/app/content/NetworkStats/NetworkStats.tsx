@@ -24,6 +24,7 @@ import Image from "next/image";
 
 const REFRESH_TRIGGER_DELAY_MS = 800;
 const REFRESH_RETRY_DELAY_MS = 2_000;
+const MAX_SLOT_REFRESH_RETRIES = 3;
 const VALIDATOR_STATS_REFRESH_INTERVAL_MS = 20_000;
 
 export default function NetworkStats() {
@@ -163,16 +164,34 @@ export default function NetworkStats() {
     return `${formatNumber(slotsUntilNextLeader)} ${slotsUntilNextLeader === 1 ? "slot" : "slots"}`;
   }, [slotsUntilNextLeader]);
 
+  const isInitialValidatorLoad = validatorStatus === "pending";
+  const isValidatorError = validatorStatus === "error";
+
   useEffect(() => {
-    if (nextScheduledSlot === null || !hasReachedScheduledSlot) {
+    if (isValidatorError || nextScheduledSlot === null || !hasReachedScheduledSlot) {
       return;
     }
 
+    const triggerRefetch = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      void refetchValidatorStats({ cancelRefetch: false });
+    };
+
     let retryInterval: ReturnType<typeof setInterval> | undefined;
+    let retries = 0;
     const initialTimeout = setTimeout(() => {
-      void refetchValidatorStats();
+      triggerRefetch();
       retryInterval = setInterval(() => {
-        void refetchValidatorStats();
+        if (retries >= MAX_SLOT_REFRESH_RETRIES) {
+          if (retryInterval) {
+            clearInterval(retryInterval);
+          }
+          return;
+        }
+        retries += 1;
+        triggerRefetch();
       }, REFRESH_RETRY_DELAY_MS);
     }, REFRESH_TRIGGER_DELAY_MS);
 
@@ -182,10 +201,13 @@ export default function NetworkStats() {
         clearInterval(retryInterval);
       }
     };
-  }, [nextScheduledSlot, hasReachedScheduledSlot, refetchValidatorStats]);
+  }, [
+    isValidatorError,
+    nextScheduledSlot,
+    hasReachedScheduledSlot,
+    refetchValidatorStats,
+  ]);
 
-  const isInitialValidatorLoad = validatorStatus === "pending";
-  const isValidatorError = validatorStatus === "error";
   const isValidatorRefreshing =
     validatorFetchStatus === "fetching" && !isInitialValidatorLoad;
   const shouldShowNextLeaderLoading =

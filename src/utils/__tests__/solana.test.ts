@@ -91,6 +91,19 @@ describe("solana utilities", () => {
       expect(resolveSolanaChain("https://api.mainnet-beta.solana.com")).toBe(
         "solana:mainnet"
       );
+      expect(
+        resolveSolanaChain("https://api.mainnet-beta.solana.com/?tag=devnet")
+      ).toBe("solana:mainnet");
+      expect(
+        resolveSolanaChain("https://mainnet.helius-rpc.com/?api-key=devnet123")
+      ).toBe("solana:mainnet");
+      expect(
+        resolveSolanaChain("https://api.mainnet-beta.solana.com/localnet")
+      ).toBe("solana:mainnet");
+      expect(
+        resolveSolanaChain("https://devnet.helius-rpc.com/?api-key=abc")
+      ).toBe("solana:devnet");
+      expect(resolveSolanaChain("http://[::1]:8899")).toBe("solana:localnet");
       expect(resolveSolanaChain(undefined)).toBe("solana:mainnet");
     });
 

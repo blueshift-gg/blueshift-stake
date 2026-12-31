@@ -102,21 +102,50 @@ describe("NetworkStats", () => {
     expect(screen.getByText("Now")).toBeInTheDocument();
     expect(screen.getByText("0 slots")).toBeInTheDocument();
 
-    // After REFRESH_TRIGGER_DELAY_MS (800ms), initial refetch fires
+    // After REFRESH_TRIGGER_DELAY_MS (800ms), initial refetch fires without canceling slow fetches
     await act(async () => {
       await vi.advanceTimersByTimeAsync(800);
     });
     expect(refetch).toHaveBeenCalledTimes(1);
+    expect(refetch).toHaveBeenCalledWith({ cancelRefetch: false });
 
-    // While still stuck at slot 1,010, retries fire every REFRESH_RETRY_DELAY_MS (2,000ms)
+    // Retries fire every REFRESH_RETRY_DELAY_MS (2,000ms) up to MAX_SLOT_REFRESH_RETRIES (3)
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
     expect(refetch).toHaveBeenCalledTimes(2);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(4_000);
     });
-    expect(refetch).toHaveBeenCalledTimes(3);
+    expect(refetch).toHaveBeenCalledTimes(4);
+
+    // After hitting MAX_SLOT_REFRESH_RETRIES, polling stops firing 2s retries
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(refetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not trigger post-slot retries while validator query is in error state", async () => {
+    const refetch = vi.fn().mockResolvedValue(undefined);
+    mockUseQuery.mockReturnValue({
+      data: {
+        totalStake: 50_000,
+        apy: 6.5,
+        currentSlot: 1_010,
+        slotDurationMs: 200,
+        upcomingLeaderSlots: [1_010],
+      },
+      status: "error",
+      fetchStatus: "idle",
+      refetch,
+    });
+
+    renderNetworkStats();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(refetch).not.toHaveBeenCalled();
   });
 
   it("shows TBD when there are no upcoming leader slots in the current epoch", () => {

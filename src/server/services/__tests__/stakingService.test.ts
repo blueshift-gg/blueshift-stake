@@ -16,7 +16,7 @@ import {
   DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
   ServerStakingService,
 } from "@/server/services/stakingService";
-import { decodeBase64, solToLamports } from "@/utils/solana";
+import { decodeBase64 } from "@/utils/solana";
 import {
   encodeDelegatedStakeAccount,
   encodeInitializedStakeAccount,
@@ -408,7 +408,29 @@ describe("ServerStakingService (Web3.js v3)", () => {
     expect(
       getInstructionProgramId(partialTx, 3).equals(StakeProgram.programId)
     ).toBe(true);
-    expect(solToLamports(2)).toBe(2_000_000_000);
+  });
+
+  it("caps getStakeAccountSummary withdrawableAmount to account lamports when active === 0n and below rent", async () => {
+    const subRentLamports = 1_500_000n;
+    const inactiveData = encodeDelegatedStakeAccount({
+      staker: user.publicKey,
+      withdrawer: user.publicKey,
+      voter: validatorVote.publicKey,
+      stake: 3n * ONE_SOL,
+      activationEpoch: 100n,
+      deactivationEpoch: 200n,
+      rentExemptReserve: RENT,
+    });
+    const conn = makeMockConnection({
+      getAccountInfo: vi.fn(async (pubkey: PublicKey) =>
+        pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)
+          ? makeAccountInfo(encodeStakeHistory([]), 1_000_000n)
+          : makeAccountInfo(inactiveData, subRentLamports)
+      ),
+    });
+    const service = new ServerStakingService(conn, validatorVote.publicKey);
+    const summary = await service.getStakeAccountSummary(stakeAddrA.toBase58());
+    expect(summary.withdrawableAmount).toBe(Number(subRentLamports) / 1e9);
   });
 
   describe("withdrawStakeTransaction", () => {

@@ -9,6 +9,7 @@ export const MAX_VALID_SLOT_DURATION_MS = 1_000;
 const PERFORMANCE_SAMPLE_LIMIT = 5;
 const SLOT_DURATION_CACHE_TTL_MS = 60_000;
 const STAKEWIZ_CACHE_TTL_MS = 60_000;
+const STAKEWIZ_FAILURE_BACKOFF_MS = 15_000;
 
 interface StakeWizValidatorResponse {
   activated_stake?: number | string;
@@ -70,6 +71,16 @@ export function calculateSlotDurationMs(
   );
 }
 
+const isUsableStakeWizResponse = (
+  data: StakeWizValidatorResponse
+): boolean => {
+  const hasIdentity =
+    typeof data.identity === 'string' && data.identity.trim().length > 0;
+  const stake = Number(data.activated_stake);
+  const hasStake = Number.isFinite(stake) && stake > 0;
+  return hasIdentity || hasStake;
+};
+
 export class ValidatorService {
   private connection: Connection;
   private voteAccount: PublicKey;
@@ -80,10 +91,14 @@ export class ValidatorService {
 
   private cachedSlotDuration: { value: number; fetchedAtMs: number } | null =
     null;
+  private inFlightSlotDuration: Promise<number> | null = null;
   private cachedStakeWiz: {
     value: StakeWizValidatorResponse;
     fetchedAtMs: number;
   } | null = null;
+  private stakeWizBackoffUntilMs = 0;
+  private inFlightStakeWiz: Promise<StakeWizValidatorResponse | null> | null =
+    null;
   private cachedLeaderSchedule: {
     epoch: bigint;
     identity: string;
@@ -107,20 +122,34 @@ export class ValidatorService {
       return this.cachedSlotDuration.value;
     }
 
-    try {
-      const samples = await this.connection.getRecentPerformanceSamples(
-        PERFORMANCE_SAMPLE_LIMIT
-      );
-      const durationMs = calculateSlotDurationMs(samples);
-      this.cachedSlotDuration = { value: durationMs, fetchedAtMs: nowMs };
-      return durationMs;
-    } catch (error) {
-      console.error('Failed to fetch recent performance samples:', error);
-      return (
-        this.cachedSlotDuration?.value ??
-        DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS
-      );
+    if (this.inFlightSlotDuration) {
+      return this.inFlightSlotDuration;
     }
+
+    const request = (async () => {
+      try {
+        const samples = await this.connection.getRecentPerformanceSamples(
+          PERFORMANCE_SAMPLE_LIMIT
+        );
+        const durationMs = calculateSlotDurationMs(samples);
+        this.cachedSlotDuration = {
+          value: durationMs,
+          fetchedAtMs: performance.now(),
+        };
+        return durationMs;
+      } catch (error) {
+        console.error('Failed to fetch recent performance samples:', error);
+        return (
+          this.cachedSlotDuration?.value ??
+          DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS
+        );
+      } finally {
+        this.inFlightSlotDuration = null;
+      }
+    })();
+
+    this.inFlightSlotDuration = request;
+    return request;
   }
 
   private async fetchVoteAccountFallback(voteAccountBase58: string): Promise<{
@@ -132,7 +161,10 @@ export class ValidatorService {
         commitment: 'finalized',
         votePubkey: voteAccountBase58,
       });
-      const match = voteAccounts.current[0] ?? voteAccounts.delinquent[0];
+      const match = [
+        ...voteAccounts.current,
+        ...voteAccounts.delinquent,
+      ].find((account) => account.votePubkey === voteAccountBase58);
 
       if (!match) {
         return { identity: null, totalStake: 0 };
@@ -167,7 +199,7 @@ export class ValidatorService {
       }
 
       const slots = result[identity];
-      return Array.isArray(slots) ? slots.map((s) => Number(s)) : null;
+      return Array.isArray(slots) ? slots.map((s) => Number(s)) : [];
     } catch (error) {
       console.error('Failed to fetch leader schedule via RPC:', error);
       return null;
@@ -188,10 +220,7 @@ export class ValidatorService {
         });
 
       const [stakeWizResult, epochInfo, slotDurationMs] = await Promise.all([
-        this.getCachedStakeWizValidator(voteAccountBase58).catch((error) => {
-          console.error('StakeWiz fetch failed, falling back to RPC:', error);
-          return null;
-        }),
+        this.getCachedStakeWizValidator(voteAccountBase58),
         epochInfoPromise,
         this.fetchClusterSlotDurationMs(),
       ]);
@@ -240,7 +269,7 @@ export class ValidatorService {
             validatorIdentity,
             epochInfo.absoluteSlot
           );
-          if (leaderSlots) {
+          if (leaderSlots !== null) {
             this.cachedLeaderSchedule = {
               epoch: epochInfo.epoch,
               identity: validatorIdentity,
@@ -265,6 +294,7 @@ export class ValidatorService {
             upcomingLeaderSlots.push(absoluteLeaderSlot);
           }
         }
+        upcomingLeaderSlots.sort((a, b) => a - b);
       }
 
       return {
@@ -290,7 +320,7 @@ export class ValidatorService {
 
   private async getCachedStakeWizValidator(
     voteAccount: string
-  ): Promise<StakeWizValidatorResponse> {
+  ): Promise<StakeWizValidatorResponse | null> {
     const nowMs = performance.now();
     if (
       this.cachedStakeWiz &&
@@ -299,9 +329,37 @@ export class ValidatorService {
       return this.cachedStakeWiz.value;
     }
 
-    const data = await this.fetchStakeWizValidator(voteAccount);
-    this.cachedStakeWiz = { value: data, fetchedAtMs: nowMs };
-    return data;
+    if (nowMs < this.stakeWizBackoffUntilMs) {
+      return this.cachedStakeWiz?.value ?? null;
+    }
+
+    if (this.inFlightStakeWiz) {
+      return this.inFlightStakeWiz;
+    }
+
+    const request = (async () => {
+      try {
+        const data = await this.fetchStakeWizValidator(voteAccount);
+        if (isUsableStakeWizResponse(data)) {
+          this.cachedStakeWiz = { value: data, fetchedAtMs: performance.now() };
+          this.stakeWizBackoffUntilMs = 0;
+          return data;
+        }
+        this.stakeWizBackoffUntilMs =
+          performance.now() + STAKEWIZ_FAILURE_BACKOFF_MS;
+        return this.cachedStakeWiz?.value ?? null;
+      } catch (error) {
+        console.error('StakeWiz fetch failed, falling back to RPC:', error);
+        this.stakeWizBackoffUntilMs =
+          performance.now() + STAKEWIZ_FAILURE_BACKOFF_MS;
+        return this.cachedStakeWiz?.value ?? null;
+      } finally {
+        this.inFlightStakeWiz = null;
+      }
+    })();
+
+    this.inFlightStakeWiz = request;
+    return request;
   }
 
   private async fetchStakeWizValidator(
@@ -324,7 +382,11 @@ export class ValidatorService {
       });
 
       if (!response.ok) {
-        if (response.status >= 400 && response.status < 500) {
+        if (
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 408
+        ) {
           throw new NonRetryableHttpError(response.status);
         }
         throw new Error(`StakeWiz responded with ${response.status}`);

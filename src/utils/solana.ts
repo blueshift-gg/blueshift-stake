@@ -68,28 +68,51 @@ const VALID_SOLANA_CHAINS: ReadonlySet<string> = new Set([
   'solana:localnet',
 ]);
 
+const inferChainFromHostOrLabel = (value: string): SolanaClusterChain => {
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) {
+    return 'solana:mainnet';
+  }
+  if (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]' ||
+    normalized.endsWith('.localhost') ||
+    /(^|[.-])localnet([.-]|$)/.test(normalized)
+  ) {
+    return 'solana:localnet';
+  }
+  if (/(^|[.-])devnet([.-]|$)/.test(normalized)) {
+    return 'solana:devnet';
+  }
+  if (/(^|[.-])testnet([.-]|$)/.test(normalized)) {
+    return 'solana:testnet';
+  }
+
+  return 'solana:mainnet';
+};
+
 export const resolveSolanaChain = (clusterOrEndpoint?: string): SolanaClusterChain => {
   const explicitChain = process.env.NEXT_PUBLIC_SOLANA_CHAIN?.trim().toLowerCase();
   if (explicitChain && VALID_SOLANA_CHAINS.has(explicitChain)) {
     return explicitChain as SolanaClusterChain;
   }
 
-  const target = (clusterOrEndpoint ?? '').toLowerCase();
-  if (target.includes('devnet')) {
-    return 'solana:devnet';
-  }
-  if (target.includes('testnet')) {
-    return 'solana:testnet';
-  }
-  if (
-    target.includes('localnet') ||
-    target.includes('localhost') ||
-    target.includes('127.0.0.1')
-  ) {
-    return 'solana:localnet';
+  const raw = (clusterOrEndpoint ?? '').trim();
+  if (!raw) {
+    return 'solana:mainnet';
   }
 
-  return 'solana:mainnet';
+  if (raw.includes('://')) {
+    try {
+      return inferChainFromHostOrLabel(new URL(raw).hostname);
+    } catch {
+      return 'solana:mainnet';
+    }
+  }
+
+  return inferChainFromHostOrLabel(raw);
 };
 
 // Validate SOL amount input

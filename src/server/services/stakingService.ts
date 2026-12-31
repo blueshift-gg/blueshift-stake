@@ -239,8 +239,9 @@ export class ServerStakingService {
       activation.status === "inactive" || activation.status === "deactivating";
 
     const withdrawableLamports = isWithdrawable
-      ? activation.inactive +
-        (activation.active === 0n ? metaData.rentExemptReserve : 0n)
+      ? activation.active === 0n
+        ? stakeAccount.lamports
+        : activation.inactive
       : 0n;
 
     return {
@@ -426,7 +427,7 @@ export class ServerStakingService {
               seed,
               lamports: stakeToRemainLamports,
             },
-            this.toLamportsNumber(rentExemptReserveLamports)
+            this.toSafeNumber(rentExemptReserveLamports)
           ).instructions
         );
       }
@@ -637,11 +638,11 @@ export class ServerStakingService {
     return {
       transaction: encodeBase64(transaction.serialize()),
       blockhash,
-      lastValidBlockHeight: this.toLamportsNumber(lastValidBlockHeight),
+      lastValidBlockHeight: this.toSafeNumber(lastValidBlockHeight),
     };
   }
 
-  private toLamportsNumber(value: bigint | number): number {
+  private toSafeNumber(value: bigint | number): number {
     if (typeof value === "bigint") {
       const num = Number(value);
       if (!Number.isSafeInteger(num)) {
