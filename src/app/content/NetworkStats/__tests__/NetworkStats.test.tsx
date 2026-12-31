@@ -36,13 +36,6 @@ function renderNetworkStats() {
 describe("NetworkStats", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    let now = 1_000;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
-    const originalAdvance = vi.advanceTimersByTime.bind(vi);
-    vi.spyOn(vi, "advanceTimersByTime").mockImplementation((ms) => {
-      now += ms;
-      return originalAdvance(ms);
-    });
   });
 
   afterEach(() => {
@@ -74,10 +67,8 @@ describe("NetworkStats", () => {
     expect(screen.getByText("460,000,100")).toBeInTheDocument();
   });
 
-  it("ticks down dynamically at slotDurationMs and triggers refetch on reaching scheduled slot", async () => {
+  it("ticks down dynamically at slotDurationMs, triggers refetch at 800ms, and retries every 2s while stuck", async () => {
     const refetch = vi.fn().mockResolvedValue(undefined);
-    let currentTime = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => currentTime);
 
     mockUseQuery.mockReturnValue({
       data: {
@@ -98,7 +89,6 @@ describe("NetworkStats", () => {
 
     // Advance 1,000ms -> 5 slots passed -> 5 slots (1s) remaining
     await act(async () => {
-      currentTime = 1_000;
       await vi.advanceTimersByTimeAsync(1_000);
     });
     expect(screen.getByText("~1s")).toBeInTheDocument();
@@ -107,18 +97,26 @@ describe("NetworkStats", () => {
 
     // Advance another 1,000ms -> reached slot 1,010 -> "Now" + 0 slots
     await act(async () => {
-      currentTime = 2_000;
       await vi.advanceTimersByTimeAsync(1_000);
     });
     expect(screen.getByText("Now")).toBeInTheDocument();
     expect(screen.getByText("0 slots")).toBeInTheDocument();
 
-    // After REFRESH_TRIGGER_DELAY_MS (800ms), refetch fires
+    // After REFRESH_TRIGGER_DELAY_MS (800ms), initial refetch fires
     await act(async () => {
-      currentTime = 2_800;
       await vi.advanceTimersByTimeAsync(800);
     });
     expect(refetch).toHaveBeenCalledTimes(1);
+
+    // While still stuck at slot 1,010, retries fire every REFRESH_RETRY_DELAY_MS (2,000ms)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(refetch).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(refetch).toHaveBeenCalledTimes(3);
   });
 
   it("shows TBD when there are no upcoming leader slots in the current epoch", () => {

@@ -1,4 +1,4 @@
-import { Connection, PublicKey, LAMPORTS_PER_SOL } from '@solana/web3.js';
+import { PublicKey, LAMPORTS_PER_SOL } from '@solana/web3.js';
 
 export type SolanaClusterChain =
   | 'solana:mainnet'
@@ -16,11 +16,6 @@ export const SOLANA_RPC_ENDPOINT =
 export const VALIDATOR_VOTE_ACCOUNT = new PublicKey(
   process.env.NEXT_PUBLIC_VALIDATOR_VOTE_ACCOUNT || DEFAULT_VALIDATOR_VOTE_ACCOUNT
 );
-
-// Create connection instance (under Alpenglow, finalized settles in ~150ms and matches confirmed).
-export const connection = new Connection(SOLANA_RPC_ENDPOINT, {
-  commitment: 'finalized',
-});
 
 // Utility functions
 export const lamportsToSol = (lamports: number | bigint): number => {
@@ -55,8 +50,7 @@ export const encodeBase64 = (bytes: Uint8Array): string => {
 
 export const decodeBase64 = (base64: string): Uint8Array => {
   if (typeof Buffer !== 'undefined') {
-    const buf = Buffer.from(base64, 'base64');
-    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+    return new Uint8Array(Buffer.from(base64, 'base64'));
   }
 
   const binary = atob(base64);

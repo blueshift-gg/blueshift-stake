@@ -10,10 +10,8 @@ import { resolveSolanaChain, SOLANA_RPC_ENDPOINT } from "@/utils/solana";
 
 const CONNECTION_CONFIG = { commitment: "finalized" } as const;
 
-const endpoint = process.env.NEXT_PUBLIC_RPC_ENDPOINT || SOLANA_RPC_ENDPOINT;
-const chain = resolveSolanaChain(
-  process.env.NEXT_PUBLIC_SOLANA_EXPLORER_CLUSTER || endpoint
-);
+const endpoint = SOLANA_RPC_ENDPOINT;
+const chain = resolveSolanaChain(endpoint);
 
 if (
   !process.env.NEXT_PUBLIC_RPC_ENDPOINT &&

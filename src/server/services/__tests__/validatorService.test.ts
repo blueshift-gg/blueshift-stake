@@ -67,7 +67,7 @@ describe("ValidatorService", () => {
     vi.restoreAllMocks();
   });
 
-  it("fetches stats via v3 RPCs, caches slotDurationMs and identity, and compensates server latency", async () => {
+  it("fetches stats via v3 RPCs, caches slotDurationMs, StakeWiz, and (epoch, identity) leaderSchedule, and compensates server latency", async () => {
     let perfNow = 1_000;
     vi.spyOn(performance, "now").mockImplementation(() => perfNow);
 
@@ -125,74 +125,143 @@ describe("ValidatorService", () => {
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
 
-    // Second call within 60s reuses cached slotDurationMs and prefetches leaderSchedule in parallel
+    // Second call within 60s reuses cached slotDurationMs, StakeWiz, and (epoch, identity) leaderSchedule
     perfNow = 20_000;
-    mockFetch.mockImplementationOnce(async () => {
-      return new Response(
-        JSON.stringify({
-          activated_stake: 123_500,
-          total_apy: 7.5,
-          identity: identityPubkey.publicKey.toBase58(),
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
-    });
-
     const second = await service.getOurValidatorInfo();
     expect(second.slotDurationMs).toBe(209.8);
     expect(getRecentPerformanceSamples).toHaveBeenCalledTimes(1);
-    expect(getLeaderSchedule).toHaveBeenLastCalledWith(null, {
+    expect(getLeaderSchedule).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches leaderSchedule anchored to epochInfo.absoluteSlot on epoch change or identity rotation", async () => {
+    const newIdentity = (await Keypair.generate()).publicKey.toBase58();
+    const oldIdentity = identityPubkey.publicKey.toBase58();
+    let perfNow = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => perfNow);
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ activated_stake: 100, total_apy: 5, identity: oldIdentity }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ activated_stake: 100, total_apy: 5, identity: newIdentity }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ activated_stake: 100, total_apy: 5, identity: newIdentity }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+    const getEpochInfo = vi
+      .fn()
+      .mockResolvedValueOnce({
+        epoch: 1065n,
+        slotIndex: 10n,
+        slotsInEpoch: 432_000n,
+        absoluteSlot: 460_000_010n,
+      })
+      .mockResolvedValueOnce({
+        epoch: 1065n,
+        slotIndex: 20n,
+        slotsInEpoch: 432_000n,
+        absoluteSlot: 460_000_020n,
+      })
+      .mockResolvedValueOnce({
+        epoch: 1066n,
+        slotIndex: 5n,
+        slotsInEpoch: 432_000n,
+        absoluteSlot: 460_432_005n,
+      });
+
+    const getLeaderSchedule = vi
+      .fn()
+      .mockResolvedValueOnce({ [oldIdentity]: [50n] })
+      .mockResolvedValueOnce({ [newIdentity]: [80n] })
+      .mockResolvedValueOnce({ [newIdentity]: [12n] });
+
+    const mockConnection = {
+      getEpochInfo,
+      getRecentPerformanceSamples: vi.fn(async () => [
+        { numSlots: 300n, samplePeriodSecs: 60 },
+      ]),
+      getLeaderSchedule,
+      getVoteAccounts: vi.fn(),
+    } as unknown as Connection;
+
+    const service = new ValidatorService(mockConnection, votePubkey.publicKey);
+    const first = await service.getOurValidatorInfo();
+    expect(first.upcomingLeaderSlots).toEqual([460_000_050]);
+
+    // Advance past 60s StakeWiz TTL with rotated identity in same epoch
+    perfNow = 65_000;
+    const rotated = await service.getOurValidatorInfo();
+    expect(rotated.upcomingLeaderSlots).toEqual([460_000_080]);
+    expect(getLeaderSchedule).toHaveBeenNthCalledWith(2, 460_000_020n, {
       commitment: "processed",
-      identity: identityPubkey.publicKey.toBase58(),
+      identity: newIdentity,
+    });
+
+    // Advance past 60s TTL into next epoch with same identity
+    perfNow = 130_000;
+    const nextEpoch = await service.getOurValidatorInfo();
+    expect(nextEpoch.upcomingLeaderSlots).toEqual([460_432_012]);
+    expect(getLeaderSchedule).toHaveBeenNthCalledWith(3, 460_432_005n, {
+      commitment: "processed",
+      identity: newIdentity,
     });
   });
 
-  it("falls back to connection.getVoteAccounts when StakeWiz fails", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.spyOn(globalThis, "fetch").mockRejectedValue(
-        new Error("StakeWiz down")
-      );
-      vi.spyOn(console, "error").mockImplementation(() => {});
+  it("falls back to filtered connection.getVoteAccounts without retrying HTTP 4xx StakeWiz responses", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("rate limited", { status: 429 }));
+    vi.spyOn(console, "error").mockImplementation(() => {});
 
-      const mockConnection = {
-        getEpochInfo: vi.fn(async () => ({
-          epoch: 1065n,
-          slotIndex: 10n,
-          slotsInEpoch: 432_000n,
-          absoluteSlot: 460_000_010n,
-        })),
-        getRecentPerformanceSamples: vi.fn(async () => [
-          { numSlots: 300n, samplePeriodSecs: 60 },
-        ]),
-        getVoteAccounts: vi.fn(async () => ({
-          current: [
-            {
-              votePubkey: votePubkey.publicKey.toBase58(),
-              nodePubkey: identityPubkey.publicKey.toBase58(),
-              activatedStake: 50_000_000_000_000n,
-            },
-          ],
-          delinquent: [],
-        })),
-        getLeaderSchedule: vi.fn(async () => ({
-          [identityPubkey.publicKey.toBase58()]: [40n, 41n],
-        })),
-      } as unknown as Connection;
+    const mockConnection = {
+      getEpochInfo: vi.fn(async () => ({
+        epoch: 1065n,
+        slotIndex: 10n,
+        slotsInEpoch: 432_000n,
+        absoluteSlot: 460_000_010n,
+      })),
+      getRecentPerformanceSamples: vi.fn(async () => [
+        { numSlots: 300n, samplePeriodSecs: 60 },
+      ]),
+      getVoteAccounts: vi.fn(async () => ({
+        current: [
+          {
+            votePubkey: votePubkey.publicKey.toBase58(),
+            nodePubkey: identityPubkey.publicKey.toBase58(),
+            activatedStake: 50_000_000_000_000n,
+          },
+        ],
+        delinquent: [],
+      })),
+      getLeaderSchedule: vi.fn(async () => ({
+        [identityPubkey.publicKey.toBase58()]: [40n, 41n],
+      })),
+    } as unknown as Connection;
 
-      const service = new ValidatorService(mockConnection, votePubkey.publicKey);
-      const promise = service.getOurValidatorInfo();
-      await vi.runAllTimersAsync();
-      const result = await promise;
+    const service = new ValidatorService(mockConnection, votePubkey.publicKey);
+    const result = await service.getOurValidatorInfo();
 
-      expect(result.totalStake).toBe(50_000);
-      expect(result.apy).toBe(0);
-      expect(result.slotDurationMs).toBe(200);
-      expect(result.currentSlot).toBe(460_000_010);
-      expect(result.upcomingLeaderSlots).toEqual([460_000_040, 460_000_041]);
-      expect(mockConnection.getVoteAccounts).toHaveBeenCalledWith("finalized");
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(result.totalStake).toBe(50_000);
+    expect(result.apy).toBe(0);
+    expect(result.slotDurationMs).toBe(200);
+    expect(result.currentSlot).toBe(460_000_010);
+    expect(result.upcomingLeaderSlots).toEqual([460_000_040, 460_000_041]);
+    expect(mockConnection.getVoteAccounts).toHaveBeenCalledWith({
+      commitment: "finalized",
+      votePubkey: votePubkey.publicKey.toBase58(),
+    });
   });
 });

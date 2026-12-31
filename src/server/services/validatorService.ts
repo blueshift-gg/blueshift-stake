@@ -1,9 +1,6 @@
 import { Connection, PublicKey } from '@solana/web3.js';
-import {
-  connection,
-  lamportsToSol,
-  VALIDATOR_VOTE_ACCOUNT,
-} from '@/utils/solana';
+import { connection } from '@/server/connection';
+import { lamportsToSol, VALIDATOR_VOTE_ACCOUNT } from '@/utils/solana';
 
 export const DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS = 200;
 export const MIN_VALID_SLOT_DURATION_MS = 50;
@@ -11,11 +8,19 @@ export const MAX_VALID_SLOT_DURATION_MS = 1_000;
 
 const PERFORMANCE_SAMPLE_LIMIT = 5;
 const SLOT_DURATION_CACHE_TTL_MS = 60_000;
+const STAKEWIZ_CACHE_TTL_MS = 60_000;
 
 interface StakeWizValidatorResponse {
   activated_stake?: number | string;
   total_apy?: number | string;
   identity?: string;
+}
+
+class NonRetryableHttpError extends Error {
+  constructor(status: number) {
+    super(`StakeWiz responded with ${status}`);
+    this.name = 'NonRetryableHttpError';
+  }
 }
 
 export interface PerformanceSampleLike {
@@ -69,13 +74,21 @@ export class ValidatorService {
   private connection: Connection;
   private voteAccount: PublicKey;
   private readonly stakeWizEndpoint = 'https://api.stakewiz.com/validator';
-  private readonly maxRetries = 3;
-  private readonly retryDelayMs = 500;
-  private readonly requestTimeoutMs = 5_000;
+  private readonly maxRetries = 2;
+  private readonly retryDelayMs = 300;
+  private readonly requestTimeoutMs = 2_000;
 
   private cachedSlotDuration: { value: number; fetchedAtMs: number } | null =
     null;
-  private cachedIdentity: string | null = null;
+  private cachedStakeWiz: {
+    value: StakeWizValidatorResponse;
+    fetchedAtMs: number;
+  } | null = null;
+  private cachedLeaderSchedule: {
+    epoch: bigint;
+    identity: string;
+    relativeSlots: number[];
+  } | null = null;
 
   constructor(
     rpcConnection: Connection = connection,
@@ -115,11 +128,11 @@ export class ValidatorService {
     totalStake: number;
   }> {
     try {
-      const voteAccounts = await this.connection.getVoteAccounts('finalized');
-      const allAccounts = [...voteAccounts.current, ...voteAccounts.delinquent];
-      const match = allAccounts.find(
-        (account) => account.votePubkey === voteAccountBase58
-      );
+      const voteAccounts = await this.connection.getVoteAccounts({
+        commitment: 'finalized',
+        votePubkey: voteAccountBase58,
+      });
+      const match = voteAccounts.current[0] ?? voteAccounts.delinquent[0];
 
       if (!match) {
         return { identity: null, totalStake: 0 };
@@ -137,14 +150,14 @@ export class ValidatorService {
 
   private async getLeaderSlotsForIdentity(
     identity: string,
-    slot?: bigint
+    slot: bigint
   ): Promise<number[] | null> {
     if (!identity) {
       return null;
     }
 
     try {
-      const result = await this.connection.getLeaderSchedule(slot ?? null, {
+      const result = await this.connection.getLeaderSchedule(slot, {
         commitment: 'processed',
         identity,
       });
@@ -174,21 +187,14 @@ export class ValidatorService {
           return info;
         });
 
-      const cachedIdentityAtStart = this.cachedIdentity;
-      const leaderSchedulePromise = cachedIdentityAtStart
-        ? this.getLeaderSlotsForIdentity(cachedIdentityAtStart)
-        : Promise.resolve(null);
-
-      const [stakeWizResult, epochInfo, slotDurationMs, prefetchedLeaderSlots] =
-        await Promise.all([
-          this.fetchStakeWizValidator(voteAccountBase58).catch((error) => {
-            console.error('StakeWiz fetch failed, falling back to RPC:', error);
-            return null;
-          }),
-          epochInfoPromise,
-          this.fetchClusterSlotDurationMs(),
-          leaderSchedulePromise,
-        ]);
+      const [stakeWizResult, epochInfo, slotDurationMs] = await Promise.all([
+        this.getCachedStakeWizValidator(voteAccountBase58).catch((error) => {
+          console.error('StakeWiz fetch failed, falling back to RPC:', error);
+          return null;
+        }),
+        epochInfoPromise,
+        this.fetchClusterSlotDurationMs(),
+      ]);
 
       let totalStake = 0;
       let apy = 0;
@@ -217,24 +223,31 @@ export class ValidatorService {
         }
       }
 
-      if (validatorIdentity) {
-        this.cachedIdentity = validatorIdentity;
-      }
-
       const absoluteSlot = Number(epochInfo.absoluteSlot);
       const slotIndex = Number(epochInfo.slotIndex);
       const epochStartSlot = absoluteSlot - slotIndex;
 
-      let leaderSlots = prefetchedLeaderSlots;
-      if (
-        !leaderSlots &&
-        validatorIdentity &&
-        validatorIdentity !== cachedIdentityAtStart
-      ) {
-        leaderSlots = await this.getLeaderSlotsForIdentity(
-          validatorIdentity,
-          epochInfo.absoluteSlot
-        );
+      let leaderSlots: number[] | null = null;
+      if (validatorIdentity) {
+        if (
+          this.cachedLeaderSchedule &&
+          this.cachedLeaderSchedule.epoch === epochInfo.epoch &&
+          this.cachedLeaderSchedule.identity === validatorIdentity
+        ) {
+          leaderSlots = this.cachedLeaderSchedule.relativeSlots;
+        } else {
+          leaderSlots = await this.getLeaderSlotsForIdentity(
+            validatorIdentity,
+            epochInfo.absoluteSlot
+          );
+          if (leaderSlots) {
+            this.cachedLeaderSchedule = {
+              epoch: epochInfo.epoch,
+              identity: validatorIdentity,
+              relativeSlots: leaderSlots,
+            };
+          }
+        }
       }
 
       const serverElapsedMs =
@@ -275,6 +288,22 @@ export class ValidatorService {
     }
   }
 
+  private async getCachedStakeWizValidator(
+    voteAccount: string
+  ): Promise<StakeWizValidatorResponse> {
+    const nowMs = performance.now();
+    if (
+      this.cachedStakeWiz &&
+      nowMs - this.cachedStakeWiz.fetchedAtMs < STAKEWIZ_CACHE_TTL_MS
+    ) {
+      return this.cachedStakeWiz.value;
+    }
+
+    const data = await this.fetchStakeWizValidator(voteAccount);
+    this.cachedStakeWiz = { value: data, fetchedAtMs: nowMs };
+    return data;
+  }
+
   private async fetchStakeWizValidator(
     voteAccount: string,
     attempt = 1
@@ -295,12 +324,15 @@ export class ValidatorService {
       });
 
       if (!response.ok) {
+        if (response.status >= 400 && response.status < 500) {
+          throw new NonRetryableHttpError(response.status);
+        }
         throw new Error(`StakeWiz responded with ${response.status}`);
       }
 
       return (await response.json()) as StakeWizValidatorResponse;
     } catch (error) {
-      if (attempt >= this.maxRetries) {
+      if (error instanceof NonRetryableHttpError || attempt >= this.maxRetries) {
         throw error;
       }
 

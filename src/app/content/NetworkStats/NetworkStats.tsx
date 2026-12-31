@@ -35,7 +35,7 @@ export default function NetworkStats() {
     refetch: refetchValidatorStats,
   } = trpc.validator.stats.useQuery(undefined, {
     refetchInterval: VALIDATOR_STATS_REFRESH_INTERVAL_MS,
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
   });
 
   const validatorStats = validatorStatsData ?? {
@@ -81,25 +81,6 @@ export default function NetworkStats() {
     setProjectedSlotEstimate(estimateCurrentSlot(nextAnchor, nowMs));
   }, [validatorStats.currentSlot, slotDurationMs]);
 
-  useEffect(() => {
-    const tickIntervalMs = Math.max(100, Math.round(slotDurationMs));
-
-    const interval = setInterval(() => {
-      const anchor = slotAnchorRef.current;
-      if (anchor.rpcSlot <= 0) {
-        return;
-      }
-
-      const estimated = estimateCurrentSlot(anchor, performance.now());
-      setProjectedSlotEstimate((prev) => (estimated > prev ? estimated : prev));
-    }, tickIntervalMs);
-
-    return () => clearInterval(interval);
-  }, [slotDurationMs]);
-
-  const validatorVoteAccount = VALIDATOR_VOTE_ACCOUNT.toBase58();
-  const validatorUrl = process.env.NEXT_PUBLIC_VALIDATOR_URL;
-
   const effectiveSlot =
     projectedSlotEstimate > 0
       ? projectedSlotEstimate
@@ -118,6 +99,41 @@ export default function NetworkStats() {
 
     return upcomingFutureSlot ?? schedule[schedule.length - 1] ?? null;
   }, [upcomingLeaderSlots, effectiveSlot]);
+
+  const hasReachedScheduledSlot =
+    nextScheduledSlot !== null && nextScheduledSlot <= effectiveSlot;
+
+  useEffect(() => {
+    if (
+      validatorStats.currentSlot <= 0 ||
+      !upcomingLeaderSlots ||
+      upcomingLeaderSlots.length === 0 ||
+      hasReachedScheduledSlot
+    ) {
+      return;
+    }
+
+    const tickIntervalMs = Math.max(100, Math.round(slotDurationMs));
+
+    const interval = setInterval(() => {
+      const anchor = slotAnchorRef.current;
+      if (anchor.rpcSlot <= 0) {
+        return;
+      }
+
+      setProjectedSlotEstimate(estimateCurrentSlot(anchor, performance.now()));
+    }, tickIntervalMs);
+
+    return () => clearInterval(interval);
+  }, [
+    validatorStats.currentSlot,
+    upcomingLeaderSlots,
+    hasReachedScheduledSlot,
+    slotDurationMs,
+  ]);
+
+  const validatorVoteAccount = VALIDATOR_VOTE_ACCOUNT.toBase58();
+  const validatorUrl = process.env.NEXT_PUBLIC_VALIDATOR_URL;
 
   const slotsUntilNextLeader = useMemo(() => {
     if (nextScheduledSlot === null) {
@@ -147,35 +163,25 @@ export default function NetworkStats() {
     return `${formatNumber(slotsUntilNextLeader)} ${slotsUntilNextLeader === 1 ? "slot" : "slots"}`;
   }, [slotsUntilNextLeader]);
 
-  const hasReachedScheduledSlot =
-    nextScheduledSlot !== null && nextScheduledSlot <= effectiveSlot;
-
-  const refreshAttemptRef = useRef<{ slot: number; time: number } | null>(null);
-
   useEffect(() => {
-    if (!nextScheduledSlot || !hasReachedScheduledSlot) {
-      refreshAttemptRef.current = null;
+    if (nextScheduledSlot === null || !hasReachedScheduledSlot) {
       return;
     }
 
-    const now = performance.now();
-    const lastAttempt = refreshAttemptRef.current;
-
-    if (
-      lastAttempt &&
-      lastAttempt.slot === nextScheduledSlot &&
-      now - lastAttempt.time < REFRESH_RETRY_DELAY_MS
-    ) {
-      return;
-    }
-
-    refreshAttemptRef.current = { slot: nextScheduledSlot, time: now };
-
-    const timeout = setTimeout(() => {
+    let retryInterval: ReturnType<typeof setInterval> | undefined;
+    const initialTimeout = setTimeout(() => {
       void refetchValidatorStats();
+      retryInterval = setInterval(() => {
+        void refetchValidatorStats();
+      }, REFRESH_RETRY_DELAY_MS);
     }, REFRESH_TRIGGER_DELAY_MS);
 
-    return () => clearTimeout(timeout);
+    return () => {
+      clearTimeout(initialTimeout);
+      if (retryInterval) {
+        clearInterval(retryInterval);
+      }
+    };
   }, [nextScheduledSlot, hasReachedScheduledSlot, refetchValidatorStats]);
 
   const isInitialValidatorLoad = validatorStatus === "pending";

@@ -71,42 +71,6 @@ export const formatLamports = (
   return formatSol(solValue, decimals, options);
 };
 
-interface DurationInput {
-  hours?: number;
-  minutes?: number;
-  seconds?: number;
-}
-
-type DurationFormatConstructor = new (
-  locales?: string | string[],
-  options?: { style?: "long" | "short" | "narrow" | "digital" }
-) => { format: (duration: DurationInput) => string };
-
-const getNarrowDurationFormatter = () => {
-  const Ctor = (
-    Intl as typeof Intl & { DurationFormat?: DurationFormatConstructor }
-  ).DurationFormat;
-
-  if (typeof Ctor !== "function") {
-    return null;
-  }
-
-  return new Ctor(DEFAULT_LOCALE, { style: "narrow" });
-};
-
-const formatDurationParts = (parts: DurationInput): string => {
-  const formatter = getNarrowDurationFormatter();
-  if (formatter) {
-    return formatter.format(parts);
-  }
-
-  const tokens: string[] = [];
-  if (parts.hours) tokens.push(`${parts.hours}h`);
-  if (parts.minutes) tokens.push(`${parts.minutes}m`);
-  if (parts.seconds) tokens.push(`${parts.seconds}s`);
-  return tokens.join(" ");
-};
-
 // Formats an estimated leader-slot wait time in milliseconds for compact UI display.
 export const formatSlotDurationEstimate = (ms: number): string => {
   if (!Number.isFinite(ms) || ms <= 0) {
@@ -118,27 +82,19 @@ export const formatSlotDurationEstimate = (ms: number): string => {
   }
 
   const totalSeconds = Math.round(ms / 1_000);
-  if (totalSeconds <= 0) {
-    return "< 1s";
-  }
-
   if (totalSeconds < 60) {
-    return `~${formatDurationParts({ seconds: totalSeconds })}`;
+    return `~${totalSeconds}s`;
   }
 
   if (totalSeconds < 3_600) {
     const minutes = Math.floor(totalSeconds / 60);
     const seconds = totalSeconds % 60;
-    return `~${formatDurationParts(
-      seconds > 0 ? { minutes, seconds } : { minutes }
-    )}`;
+    return seconds > 0 ? `~${minutes}m ${seconds}s` : `~${minutes}m`;
   }
 
   const hours = Math.floor(totalSeconds / 3_600);
   const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  return `~${formatDurationParts(
-    minutes > 0 ? { hours, minutes } : { hours }
-  )}`;
+  return minutes > 0 ? `~${hours}h ${minutes}m` : `~${hours}h`;
 };
 
 // Formats a numeric value as a percentage string with clamped precision.

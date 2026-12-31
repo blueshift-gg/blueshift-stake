@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { formatLamports, formatSlotDurationEstimate } from "@/utils/format";
 
 describe("format utilities", () => {
@@ -27,28 +27,6 @@ describe("format utilities", () => {
       expect(formatSlotDurationEstimate(134_000)).toBe("~2m 14s");
       expect(formatSlotDurationEstimate(3_600_000)).toBe("~1h");
       expect(formatSlotDurationEstimate(4_320_000)).toBe("~1h 12m");
-    });
-
-    it("delegates to Intl.DurationFormat when available", () => {
-      const formatSpy = vi.fn(() => "2m 14s");
-      const MockDurationFormat = vi.fn(function () {
-        return { format: formatSpy };
-      });
-      const intlWithDuration = Intl as typeof Intl & {
-        DurationFormat?: unknown;
-      };
-      const original = intlWithDuration.DurationFormat;
-      intlWithDuration.DurationFormat = MockDurationFormat;
-
-      try {
-        expect(formatSlotDurationEstimate(134_000)).toBe("~2m 14s");
-        expect(MockDurationFormat).toHaveBeenCalledWith("en-US", {
-          style: "narrow",
-        });
-        expect(formatSpy).toHaveBeenCalledWith({ minutes: 2, seconds: 14 });
-      } finally {
-        intlWithDuration.DurationFormat = original;
-      }
     });
   });
 });

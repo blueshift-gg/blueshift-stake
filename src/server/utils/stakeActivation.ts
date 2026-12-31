@@ -40,6 +40,7 @@ export interface PrefetchedStakeActivationData {
 
 const WARMUP_COOLDOWN_RATE = 0.09;
 const STAKE_HISTORY_ENTRY_SIZE = 32;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 export function decodeStakeHistory(data: Uint8Array): StakeHistoryEntry[] {
   if (data.byteLength < 8) {
@@ -96,6 +97,10 @@ function getStakeAndActivating(
   targetEpoch: bigint,
   stakeHistory: readonly StakeHistoryEntry[]
 ): { effective: bigint; activating: bigint } {
+  if (delegation.activationEpoch === U64_MAX) {
+    // Bootstrap stakes are immediately active regardless of history or targetEpoch.
+    return { effective: delegation.stake, activating: 0n };
+  }
   if (delegation.activationEpoch === delegation.deactivationEpoch) {
     // Activated and instantly deactivated; no effective stake regardless of targetEpoch.
     return { effective: 0n, activating: 0n };
@@ -117,8 +122,7 @@ function getStakeAndActivating(
   let currentEffectiveStake = 0n;
   while (entry !== null) {
     currentEpoch++;
-    if (entry.activating <= 0n) {
-      currentEffectiveStake = delegation.stake;
+    if (entry.activating === 0n) {
       break;
     }
 
@@ -127,7 +131,7 @@ function getStakeAndActivating(
     const newlyEffectiveClusterStake =
       Number(entry.effective) * WARMUP_COOLDOWN_RATE;
     const newlyEffectiveStake = BigInt(
-      Math.max(1, Math.round(weight * newlyEffectiveClusterStake))
+      Math.max(1, Math.floor(weight * newlyEffectiveClusterStake))
     );
 
     currentEffectiveStake += newlyEffectiveStake;
@@ -187,7 +191,7 @@ export function getStakeActivatingAndDeactivating(
     const newlyNotEffectiveClusterStake =
       Number(entry.effective) * WARMUP_COOLDOWN_RATE;
     const newlyNotEffectiveStake = BigInt(
-      Math.max(1, Math.round(weight * newlyNotEffectiveClusterStake))
+      Math.max(1, Math.floor(weight * newlyNotEffectiveClusterStake))
     );
 
     currentEffectiveStake -= newlyNotEffectiveStake;
@@ -215,8 +219,10 @@ export function computeStakeActivation(params: {
   accountData: Uint8Array;
   currentEpoch: bigint;
   stakeHistory: readonly StakeHistoryEntry[];
+  decodedAccount?: StakeAccount;
 }): StakeActivation {
-  const decoded = StakeAccount.fromAccountData(params.accountData);
+  const decoded =
+    params.decodedAccount ?? StakeAccount.fromAccountData(params.accountData);
   const { state } = decoded;
 
   if (state.__kind === "Uninitialized" || state.__kind === "RewardsPool") {

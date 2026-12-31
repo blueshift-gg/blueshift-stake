@@ -1,26 +1,23 @@
 import {
   Authorized,
   Connection,
-  Keypair,
   Lockup,
   PublicKey,
   StakeAccount,
   StakeProgram,
+  SYSVAR_STAKE_HISTORY_PUBKEY,
   TransactionMessage,
   VersionedTransaction,
-  type Blockhash,
   type StakeAccountMeta,
   type TransactionInstruction,
-  type V1TransactionConfig,
 } from "@solana/web3.js";
+import { connection } from "@/server/connection";
 import {
   computeStakeActivation,
-  fetchStakeHistory,
-  getStakeActivation,
+  decodeStakeHistory,
   type StakeActivation,
 } from "@/server/utils/stakeActivation";
 import {
-  connection,
   encodeBase64,
   lamportsToSol,
   solToLamports,
@@ -31,17 +28,18 @@ const WRAPPED_SOL_MINT_ADDRESS = "So11111111111111111111111111111111111111112";
 const WRAPPED_SOL_PRICE_ENDPOINT = `https://lite-api.jup.ag/price/v3?ids=${WRAPPED_SOL_MINT_ADDRESS}`;
 
 export const DEFAULT_V1_COMPUTE_UNIT_LIMIT = 100_000;
-export const DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 524_288; // 512 KiB (16 x 32 KiB pages; Core BPF Stake ELF + sysvars is ~233 KiB)
+export const DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 524_288; // 512 KiB (Core BPF Stake ELF + sysvars is ~233 KiB)
 
-const V1_MIN_COMPUTE_UNIT_LIMIT = 50_000;
-const V1_MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
-const V1_ACCOUNT_DATA_PAGE_BYTES = 32_768;
-const V1_SIMULATION_PROBE_CONFIG: V1TransactionConfig = {
-  computeUnitLimit: 400_000,
-  loadedAccountsDataSizeLimit: 1_048_576,
-};
-const SIMULATION_PLACEHOLDER_BLOCKHASH =
-  "11111111111111111111111111111111" as Blockhash;
+function generateStakeAccountSeed(prefix: "stake" | "split"): string {
+  const randomBytes = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(randomBytes);
+  let hex = "";
+  for (const byte of randomBytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  // 6-char prefix + 24 hex chars = 30 ASCII bytes (Solana seed max is 32 bytes).
+  return `${prefix}:${hex}`;
+}
 
 export interface StakePoolInfo {
   address: string;
@@ -203,16 +201,20 @@ export class ServerStakingService {
   async getStakeAccountSummary(address: string): Promise<StakeAccountSummary> {
     const pubkey = new PublicKey(address);
 
-    const [stakeAccount, epochInfo, stakeHistory, rentExemptLamports] =
-      await Promise.all([
-        this.connection.getAccountInfo(pubkey),
-        this.connection.getEpochInfo(),
-        fetchStakeHistory(this.connection),
-        this.getMinimumBalanceForRentExemption(),
-      ]);
+    const [[stakeAccount, stakeHistoryAccount], epochInfo] = await Promise.all([
+      this.connection.getMultipleAccountsInfo([
+        pubkey,
+        SYSVAR_STAKE_HISTORY_PUBKEY,
+      ]),
+      this.connection.getEpochInfo(),
+    ]);
 
     if (!stakeAccount) {
       throw new Error("Stake account not found");
+    }
+
+    if (!stakeHistoryAccount) {
+      throw new Error("StakeHistory sysvar account not found");
     }
 
     const decoded = StakeAccount.fromAccountData(stakeAccount.data);
@@ -226,7 +228,8 @@ export class ServerStakingService {
       accountLamports: stakeAccount.lamports,
       accountData: stakeAccount.data,
       currentEpoch: epochInfo.epoch,
-      stakeHistory,
+      stakeHistory: decodeStakeHistory(stakeHistoryAccount.data),
+      decodedAccount: decoded,
     });
 
     const metaData = decoded.state.meta;
@@ -248,7 +251,7 @@ export class ServerStakingService {
       activeStake: lamportsToSol(activation.active),
       inactiveStake: lamportsToSol(activation.inactive),
       activationState: activation.status,
-      rentExemptReserve: lamportsToSol(rentExemptLamports),
+      rentExemptReserve: lamportsToSol(metaData.rentExemptReserve),
       stakingAuthority: metaData.authorized.staker.toBase58(),
       withdrawAuthority: metaData.authorized.withdrawer.toBase58(),
       status: activation.status,
@@ -295,10 +298,9 @@ export class ServerStakingService {
     try {
       const { walletAddress, amount } = params;
       const userPublicKey = new PublicKey(walletAddress);
-      const amountLamports = solToLamports(amount);
+      const amountLamports = BigInt(solToLamports(amount));
       const rentExemption = await this.getMinimumBalanceForRentExemption();
-      const minimumAmount =
-        solToLamports(0.001) + this.toLamportsNumber(rentExemption);
+      const minimumAmount = BigInt(solToLamports(0.001)) + rentExemption;
 
       if (amountLamports < minimumAmount) {
         return {
@@ -307,17 +309,24 @@ export class ServerStakingService {
         };
       }
 
-      const stakeAccount = await Keypair.generate();
+      const seed = generateStakeAccountSeed("stake");
+      const stakePubkey = await PublicKey.createWithSeed(
+        userPublicKey,
+        seed,
+        StakeProgram.programId
+      );
       const instructions = [
-        ...StakeProgram.createAccount({
+        ...StakeProgram.createAccountWithSeed({
           fromPubkey: userPublicKey,
-          stakePubkey: stakeAccount.publicKey,
+          stakePubkey,
+          basePubkey: userPublicKey,
+          seed,
           authorized: new Authorized(userPublicKey, userPublicKey),
           lockup: new Lockup(0, 0, userPublicKey),
           lamports: amountLamports,
         }).instructions,
         ...StakeProgram.delegate({
-          stakePubkey: stakeAccount.publicKey,
+          stakePubkey,
           authorizedPubkey: userPublicKey,
           votePubkey: this.validatorVoteAccount,
         }).instructions,
@@ -326,13 +335,12 @@ export class ServerStakingService {
       const prepared = await this.buildV1Transaction({
         payerKey: userPublicKey,
         instructions,
-        signers: [stakeAccount],
       });
 
       return {
         success: true,
         ...prepared,
-        stakeAccount: stakeAccount.publicKey.toBase58(),
+        stakeAccount: stakePubkey.toBase58(),
       };
     } catch (error) {
       console.error("Error preparing create stake transaction:", error);
@@ -355,7 +363,7 @@ export class ServerStakingService {
       const { walletAddress, stakeAccountAddress, withdrawAmount } = params;
       const userPublicKey = new PublicKey(walletAddress);
       const stakeAccountPubkey = new PublicKey(stakeAccountAddress);
-      const withdrawLamports = solToLamports(withdrawAmount);
+      const withdrawLamports = BigInt(solToLamports(withdrawAmount));
 
       const stakeAccountInfo =
         await this.connection.getAccountInfo(stakeAccountPubkey);
@@ -372,14 +380,10 @@ export class ServerStakingService {
         };
       }
 
-      const totalStakedLamports = this.toLamportsNumber(
-        decoded.state.stake.delegation.stake
-      );
-      const rentExemptReserveLamports = this.toLamportsNumber(
-        decoded.state.meta.rentExemptReserve
-      );
+      const totalStakedLamports = decoded.state.stake.delegation.stake;
+      const rentExemptReserveLamports = decoded.state.meta.rentExemptReserve;
 
-      if (withdrawLamports <= 0) {
+      if (withdrawLamports <= 0n) {
         return { success: false, error: "Enter a valid amount to deactivate" };
       }
 
@@ -390,33 +394,39 @@ export class ServerStakingService {
         };
       }
 
-      let stakeToRemainLamports = Math.max(
-        totalStakedLamports - withdrawLamports,
-        0
-      );
+      let stakeToRemainLamports =
+        totalStakedLamports > withdrawLamports
+          ? totalStakedLamports - withdrawLamports
+          : 0n;
 
       if (
-        stakeToRemainLamports > 0 &&
+        stakeToRemainLamports > 0n &&
         stakeToRemainLamports < rentExemptReserveLamports
       ) {
-        stakeToRemainLamports = 0;
+        stakeToRemainLamports = 0n;
       }
 
       const instructions: TransactionInstruction[] = [];
-      let splitStakeAccount: Keypair | undefined;
 
-      if (stakeToRemainLamports > 0) {
-        splitStakeAccount = await Keypair.generate();
+      if (stakeToRemainLamports > 0n) {
+        const seed = generateStakeAccountSeed("split");
+        const splitStakePubkey = await PublicKey.createWithSeed(
+          userPublicKey,
+          seed,
+          StakeProgram.programId
+        );
 
         instructions.push(
-          ...StakeProgram.split(
+          ...StakeProgram.splitWithSeed(
             {
               stakePubkey: stakeAccountPubkey,
               authorizedPubkey: userPublicKey,
-              splitStakePubkey: splitStakeAccount.publicKey,
+              splitStakePubkey,
+              basePubkey: userPublicKey,
+              seed,
               lamports: stakeToRemainLamports,
             },
-            rentExemptReserveLamports
+            this.toLamportsNumber(rentExemptReserveLamports)
           ).instructions
         );
       }
@@ -431,7 +441,6 @@ export class ServerStakingService {
       const prepared = await this.buildV1Transaction({
         payerKey: userPublicKey,
         instructions,
-        signers: splitStakeAccount ? [splitStakeAccount] : undefined,
       });
 
       return {
@@ -459,10 +468,24 @@ export class ServerStakingService {
       const userPublicKey = new PublicKey(walletAddress);
       const stakeAccountPubkey = new PublicKey(stakeAccountAddress);
 
-      const stakeAccountInfo =
-        await this.connection.getAccountInfo(stakeAccountPubkey);
+      const [[stakeAccountInfo, stakeHistoryAccount], epochInfo] =
+        await Promise.all([
+          this.connection.getMultipleAccountsInfo([
+            stakeAccountPubkey,
+            SYSVAR_STAKE_HISTORY_PUBKEY,
+          ]),
+          this.connection.getEpochInfo(),
+        ]);
+
       if (!stakeAccountInfo) {
         return { success: false, error: "Stake account not found" };
+      }
+
+      if (!stakeHistoryAccount) {
+        return {
+          success: false,
+          error: "StakeHistory sysvar account not found",
+        };
       }
 
       const decoded = StakeAccount.fromAccountData(stakeAccountInfo.data);
@@ -473,11 +496,13 @@ export class ServerStakingService {
         return { success: false, error: "Account is not an initialized stake account" };
       }
 
-      const activation = await getStakeActivation(
-        this.connection,
-        stakeAccountPubkey,
-        { accountInfo: stakeAccountInfo }
-      );
+      const activation = computeStakeActivation({
+        accountLamports: stakeAccountInfo.lamports,
+        accountData: stakeAccountInfo.data,
+        currentEpoch: epochInfo.epoch,
+        stakeHistory: decodeStakeHistory(stakeHistoryAccount.data),
+        decodedAccount: decoded,
+      });
 
       if (
         activation.status !== "inactive" &&
@@ -492,10 +517,15 @@ export class ServerStakingService {
 
       const withdrawableLamports =
         activation.active === 0n
-          ? this.toLamportsNumber(
-              activation.inactive + decoded.state.meta.rentExemptReserve
-            )
-          : this.toLamportsNumber(activation.inactive);
+          ? stakeAccountInfo.lamports
+          : activation.inactive;
+
+      if (withdrawableLamports <= 0n) {
+        return {
+          success: false,
+          error: "No withdrawable balance available yet.",
+        };
+      }
 
       const instructions = [
         ...StakeProgram.withdraw({
@@ -579,105 +609,30 @@ export class ServerStakingService {
     }
   }
 
-  private async resolveV1TransactionConfig(
-    payerKey: PublicKey,
-    instructions: TransactionInstruction[]
-  ): Promise<V1TransactionConfig> {
-    const fallback: V1TransactionConfig = {
-      computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
-      loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-    };
-
-    if (typeof this.connection.simulateTransaction !== "function") {
-      return fallback;
-    }
-
-    try {
-      const probeMessage = new TransactionMessage({
-        payerKey,
-        recentBlockhash: SIMULATION_PLACEHOLDER_BLOCKHASH,
-        instructions,
-        transactionConfig: V1_SIMULATION_PROBE_CONFIG,
-      }).compileToV1Message();
-      const probeTransaction = new VersionedTransaction(probeMessage);
-
-      const simulation = await this.connection.simulateTransaction(
-        probeTransaction,
-        {
-          sigVerify: false,
-          replaceRecentBlockhash: true,
-        }
-      );
-
-      if (simulation.value.err !== null) {
-        return fallback;
-      }
-
-      const computeUnitLimit =
-        simulation.value.unitsConsumed != null &&
-        simulation.value.unitsConsumed > 0n
-          ? Math.min(
-              V1_MAX_COMPUTE_UNIT_LIMIT,
-              Math.max(
-                V1_MIN_COMPUTE_UNIT_LIMIT,
-                Math.ceil(Number(simulation.value.unitsConsumed) * 1.5)
-              )
-            )
-          : DEFAULT_V1_COMPUTE_UNIT_LIMIT;
-
-      const loadedAccountsDataSizeLimit =
-        typeof simulation.value.loadedAccountsDataSize === "number" &&
-        simulation.value.loadedAccountsDataSize > 0
-          ? Math.ceil(
-              (simulation.value.loadedAccountsDataSize +
-                V1_ACCOUNT_DATA_PAGE_BYTES) /
-                V1_ACCOUNT_DATA_PAGE_BYTES
-            ) * V1_ACCOUNT_DATA_PAGE_BYTES
-          : DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT;
-
-      return {
-        computeUnitLimit,
-        loadedAccountsDataSizeLimit,
-      };
-    } catch {
-      return fallback;
-    }
-  }
-
   private async buildV1Transaction(params: {
     payerKey: PublicKey;
     instructions: TransactionInstruction[];
-    signers?: Keypair[];
-    transactionConfig?: V1TransactionConfig;
   }): Promise<{
     transaction: string;
     blockhash: string;
     lastValidBlockHeight: number;
   }> {
-    const [{ blockhash, lastValidBlockHeight }, transactionConfig] =
-      await Promise.all([
-        this.connection.getLatestBlockhash("finalized"),
-        params.transactionConfig
-          ? Promise.resolve(params.transactionConfig)
-          : this.resolveV1TransactionConfig(
-              params.payerKey,
-              params.instructions
-            ),
-      ]);
+    const { blockhash, lastValidBlockHeight } =
+      await this.connection.getLatestBlockhash("finalized");
 
+    // In txv1, ComputeBudgetProgram instructions are no-ops and unset limits default to 0.
+    // All four flows contain fixed native System/Stake instructions (~233 KiB incl. Core BPF Stake ELF),
+    // and flat priority fees are unaffected by CU limit headroom.
     const message = new TransactionMessage({
       payerKey: params.payerKey,
       recentBlockhash: blockhash,
       instructions: params.instructions,
-      transactionConfig,
+      transactionConfig: {
+        computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+        loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+      },
     }).compileToV1Message();
     const transaction = new VersionedTransaction(message);
-
-    if (params.signers && params.signers.length > 0) {
-      await transaction.sign(params.signers, {
-        lastValidBlockHeight: BigInt(lastValidBlockHeight),
-      });
-    }
 
     return {
       transaction: encodeBase64(transaction.serialize()),
@@ -708,12 +663,14 @@ export class ServerStakingService {
     sourceAccount: PublicKey,
     destinationAccount: PublicKey
   ): Promise<{ success: boolean; error?: string }> {
-    const [sourceInfo, destinationInfo, epochInfo, stakeHistory] =
+    const [[sourceInfo, destinationInfo, stakeHistoryAccount], epochInfo] =
       await Promise.all([
-        this.connection.getAccountInfo(sourceAccount),
-        this.connection.getAccountInfo(destinationAccount),
+        this.connection.getMultipleAccountsInfo([
+          sourceAccount,
+          destinationAccount,
+          SYSVAR_STAKE_HISTORY_PUBKEY,
+        ]),
         this.connection.getEpochInfo(),
-        fetchStakeHistory(this.connection),
       ]);
 
     if (!sourceInfo) {
@@ -722,6 +679,13 @@ export class ServerStakingService {
 
     if (!destinationInfo) {
       return { success: false, error: "Destination stake account not found." };
+    }
+
+    if (!stakeHistoryAccount) {
+      return {
+        success: false,
+        error: "Unable to fetch stake activation status for merge validation.",
+      };
     }
 
     let sourceDecoded: StakeAccount;
@@ -813,17 +777,20 @@ export class ServerStakingService {
     let destinationActivation: StakeActivation;
 
     try {
+      const stakeHistory = decodeStakeHistory(stakeHistoryAccount.data);
       sourceActivation = computeStakeActivation({
         accountLamports: sourceInfo.lamports,
         accountData: sourceInfo.data,
         currentEpoch: epochInfo.epoch,
         stakeHistory,
+        decodedAccount: sourceDecoded,
       });
       destinationActivation = computeStakeActivation({
         accountLamports: destinationInfo.lamports,
         accountData: destinationInfo.data,
         currentEpoch: epochInfo.epoch,
         stakeHistory,
+        decodedAccount: destinationDecoded,
       });
     } catch (error) {
       console.error("Failed to fetch stake activation status:", error);

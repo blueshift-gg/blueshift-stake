@@ -167,7 +167,7 @@ describe("stakeActivation", () => {
     });
   });
 
-  it("returns active safely without NaN when history activating stake is 0", async () => {
+  it("breaks safely without NaN when history activating stake is 0 (matching Agave Rust)", async () => {
     const { staker, voter } = await makeKeys();
     const result = computeStakeActivation({
       accountLamports: STAKE + RENT,
@@ -187,10 +187,119 @@ describe("stakeActivation", () => {
     });
 
     expect(result).toEqual({
+      status: "activating",
+      active: 0n,
+      inactive: STAKE,
+    });
+  });
+
+  it("truncates warmup and cooldown deltas toward zero (Math.floor, matching Rust as u64)", async () => {
+    const { staker, voter } = await makeKeys();
+
+    // weight = 505 / 1000 = 0.505; newlyEffectiveCluster = 1010 * 0.09 = 90.9
+    // product = 45.9045 -> floor = 45 (round would overestimate 46)
+    const warmup = computeStakeActivation({
+      accountLamports: 505n + RENT,
+      accountData: encodeDelegatedStakeAccount({
+        staker,
+        withdrawer: staker,
+        voter,
+        stake: 505n,
+        activationEpoch: 100n,
+        deactivationEpoch: U64_MAX,
+        rentExemptReserve: RENT,
+      }),
+      currentEpoch: 101n,
+      stakeHistory: [
+        { epoch: 100n, effective: 1_010n, activating: 1_000n, deactivating: 0n },
+      ],
+    });
+    expect(warmup).toEqual({
+      status: "activating",
+      active: 45n,
+      inactive: 460n,
+    });
+
+    // Partial cooldown: 505 - floor(45.9045) = 460 active, 45 inactive (NOT 46)
+    const cooldown = computeStakeActivation({
+      accountLamports: 505n + RENT,
+      accountData: encodeDelegatedStakeAccount({
+        staker,
+        withdrawer: staker,
+        voter,
+        stake: 505n,
+        activationEpoch: 90n,
+        deactivationEpoch: 100n,
+        rentExemptReserve: RENT,
+      }),
+      currentEpoch: 101n,
+      stakeHistory: [
+        { epoch: 100n, effective: 1_010n, activating: 0n, deactivating: 1_000n },
+      ],
+    });
+    expect(cooldown).toEqual({
+      status: "deactivating",
+      active: 460n,
+      inactive: 45n,
+    });
+  });
+
+  it("treats bootstrap stakes (activationEpoch === U64_MAX) as active", async () => {
+    const { staker, voter } = await makeKeys();
+    const result = computeStakeActivation({
+      accountLamports: STAKE + RENT,
+      accountData: encodeDelegatedStakeAccount({
+        staker,
+        withdrawer: staker,
+        voter,
+        stake: STAKE,
+        activationEpoch: U64_MAX,
+        deactivationEpoch: U64_MAX,
+        rentExemptReserve: RENT,
+      }),
+      currentEpoch: 1065n,
+      stakeHistory: [],
+    });
+
+    expect(result).toEqual({
       status: "active",
       active: STAKE,
       inactive: 0n,
     });
+  });
+
+  it("reuses decodedAccount without calling StakeAccount.fromAccountData again", async () => {
+    const { StakeAccount } = await import("@solana/web3.js");
+    const { staker, voter } = await makeKeys();
+    const accountData = encodeDelegatedStakeAccount({
+      staker,
+      withdrawer: staker,
+      voter,
+      stake: STAKE,
+      activationEpoch: 100n,
+      deactivationEpoch: U64_MAX,
+      rentExemptReserve: RENT,
+    });
+    const decodedAccount = StakeAccount.fromAccountData(accountData);
+    const spy = vi.spyOn(StakeAccount, "fromAccountData");
+
+    try {
+      const result = computeStakeActivation({
+        accountLamports: STAKE + RENT,
+        accountData,
+        currentEpoch: 1065n,
+        stakeHistory: [],
+        decodedAccount,
+      });
+      expect(result).toEqual({
+        status: "active",
+        active: STAKE,
+        inactive: 0n,
+      });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("returns deactivating during the deactivation epoch and partial cooldown", async () => {
