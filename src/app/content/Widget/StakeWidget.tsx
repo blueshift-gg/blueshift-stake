@@ -4,11 +4,14 @@ import classNames from "classnames";
 import { anticipate, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import { isValidSolAmount, getMinimumStakeAmount } from "@/utils/solana";
+import { useConnection, useWallet } from "@solana/wallet-adapter";
+import {
+  decodeBase64,
+  getMinimumStakeAmount,
+  isValidSolAmount,
+} from "@/utils/solana";
 import { trpc } from "@/utils/trpc";
 import { Transaction } from "@solana/web3.js";
-import { Buffer } from "buffer";
 import {
   formatAmountInput,
   formatNumber,
@@ -145,23 +148,23 @@ export default function StakeWidget() {
 
   const sendSignedTransaction = useCallback(
     async (signedTransaction: Transaction) => {
-      const serializedTransaction = signedTransaction.serialize();
+      const serializedTransaction = await signedTransaction.serialize();
       const signature = await connection.sendRawTransaction(
         serializedTransaction,
         {
           skipPreflight: false,
-          preflightCommitment: "confirmed",
+          preflightCommitment: "finalized",
         }
       );
 
       const blockhashInfo =
         signedTransaction.recentBlockhash &&
-        signedTransaction.lastValidBlockHeight
+        signedTransaction.lastValidBlockHeight !== undefined
           ? {
               blockhash: signedTransaction.recentBlockhash,
               lastValidBlockHeight: signedTransaction.lastValidBlockHeight,
             }
-          : await connection.getLatestBlockhash();
+          : await connection.getLatestBlockhash("finalized");
 
       await connection.confirmTransaction(
         {
@@ -169,7 +172,7 @@ export default function StakeWidget() {
           blockhash: blockhashInfo.blockhash,
           lastValidBlockHeight: blockhashInfo.lastValidBlockHeight,
         },
-        "confirmed"
+        "finalized"
       );
 
       return signature;
@@ -281,7 +284,7 @@ export default function StakeWidget() {
       }
 
       const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
+        decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
@@ -371,7 +374,7 @@ export default function StakeWidget() {
       }
 
       const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
+        decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
@@ -447,7 +450,7 @@ export default function StakeWidget() {
       }
 
       const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
+        decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 
@@ -515,7 +518,7 @@ export default function StakeWidget() {
       }
 
       const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
+        decodeBase64(preparation.transaction)
       );
       const signedTransaction = await signTransaction(transaction);
 

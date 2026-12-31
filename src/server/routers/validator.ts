@@ -6,6 +6,7 @@ const validatorStatsSchema = z.object({
   totalStake: z.number(),
   apy: z.number(),
   currentSlot: z.number(),
+  slotDurationMs: z.number().positive(),
   upcomingLeaderSlots: z.array(z.number()),
 });
 

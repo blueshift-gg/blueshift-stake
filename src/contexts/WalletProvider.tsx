@@ -2,37 +2,36 @@
 
 import {
   ConnectionProvider,
+  WalletModalProvider,
   WalletProvider,
-} from "@solana/wallet-adapter-react";
-import { WalletModalProvider } from "@solana/wallet-adapter-react-ui";
-import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
-import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
-import { useMemo } from "react";
+} from "@solana/wallet-adapter";
+import "@solana/wallet-adapter/styles.css";
+import { resolveSolanaChain, SOLANA_RPC_ENDPOINT } from "@/utils/solana";
 
-import "@solana/wallet-adapter-react-ui/styles.css";
+const CONNECTION_CONFIG = { commitment: "finalized" } as const;
 
-const rpcEndpoint = process.env.NEXT_PUBLIC_RPC_ENDPOINT;
+const endpoint = process.env.NEXT_PUBLIC_RPC_ENDPOINT || SOLANA_RPC_ENDPOINT;
+const chain = resolveSolanaChain(
+  process.env.NEXT_PUBLIC_SOLANA_EXPLORER_CLUSTER || endpoint
+);
+
+if (
+  !process.env.NEXT_PUBLIC_RPC_ENDPOINT &&
+  process.env.NODE_ENV === "development"
+) {
+  console.warn(
+    "NEXT_PUBLIC_RPC_ENDPOINT is not set; falling back to default mainnet endpoint."
+  );
+}
 
 export default function SolanaWalletProvider({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  if (!rpcEndpoint) {
-    throw new Error("NEXT_PUBLIC_RPC_ENDPOINT is not set");
-  }
-
-  const wallets = useMemo(
-    () => [new PhantomWalletAdapter(), new SolflareWalletAdapter()],
-    []
-  );
-
   return (
-    <ConnectionProvider
-      endpoint={rpcEndpoint}
-      config={{ commitment: "processed", httpAgent: false }}
-    >
-      <WalletProvider wallets={wallets} autoConnect>
+    <ConnectionProvider endpoint={endpoint} config={CONNECTION_CONFIG}>
+      <WalletProvider chain={chain} autoConnect>
         <WalletModalProvider>{children}</WalletModalProvider>
       </WalletProvider>
     </ConnectionProvider>

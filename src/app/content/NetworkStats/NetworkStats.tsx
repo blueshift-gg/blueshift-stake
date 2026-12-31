@@ -2,7 +2,18 @@
 import Badge from "@/components/Badge/Badge";
 import Icon from "@/components/Icon/Icon";
 import { shortenString } from "@/utils/utils";
-import { formatNumber, formatPercent, formatSol } from "@/utils/format";
+import {
+  formatNumber,
+  formatPercent,
+  formatSlotDurationEstimate,
+  formatSol,
+} from "@/utils/format";
+import {
+  createSlotAnchor,
+  DEFAULT_SLOT_DURATION_MS,
+  estimateCurrentSlot,
+  type SlotAnchor,
+} from "@/utils/slotEstimator";
 import classNames from "classnames";
 import { useTranslations } from "next-intl";
 import { motion } from "motion/react";
@@ -11,11 +22,9 @@ import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { VALIDATOR_VOTE_ACCOUNT } from "@/utils/solana";
 import Image from "next/image";
 
-const SLOT_INTERVAL_MS = 400;
-const MAX_SLOT_PROJECTION_DELTA = 64;
-const REFRESH_TRIGGER_DELAY_MS = 1_500;
+const REFRESH_TRIGGER_DELAY_MS = 800;
 const REFRESH_RETRY_DELAY_MS = 2_000;
-const VALIDATOR_STATS_REFRESH_INTERVAL_MS = 30_000;
+const VALIDATOR_STATS_REFRESH_INTERVAL_MS = 20_000;
 
 export default function NetworkStats() {
   const t = useTranslations();
@@ -33,19 +42,24 @@ export default function NetworkStats() {
     totalStake: 0,
     apy: 0,
     currentSlot: 0,
+    slotDurationMs: DEFAULT_SLOT_DURATION_MS,
     upcomingLeaderSlots: [],
   };
 
-  // Constants hoisted outside component for reuse.
+  const slotDurationMs =
+    validatorStats.slotDurationMs > 0
+      ? validatorStats.slotDurationMs
+      : DEFAULT_SLOT_DURATION_MS;
 
-  // Track the last authoritative slot/time so we can smoothly project forward between RPC refreshes.
-  const projectionBaselineRef = useRef<{ slot: number; timestamp: number }>({
-    slot: 0,
-    timestamp: 0,
-  });
+  // Track an immutable RPC baseline so projection stays monotonic and drift-corrected between refreshes.
+  const slotAnchorRef = useRef<SlotAnchor>(
+    createSlotAnchor({
+      rpcSlot: 0,
+      slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+      nowMs: 0,
+    })
+  );
   const [projectedSlotEstimate, setProjectedSlotEstimate] = useState(0);
-
-  // The React Query hook handles initial fetch and background refresh.
 
   useEffect(() => {
     const latestNetworkSlot = validatorStats.currentSlot;
@@ -54,63 +68,42 @@ export default function NetworkStats() {
       return;
     }
 
-    projectionBaselineRef.current = {
-      slot: latestNetworkSlot,
-      timestamp: Date.now(),
-    };
-    setProjectedSlotEstimate(latestNetworkSlot);
-  }, [validatorStats.currentSlot]);
-
-  const currentNetworkSlot = validatorStats.currentSlot ?? 0;
+    const nowMs = performance.now();
+    const nextAnchor = createSlotAnchor({
+      rpcSlot: latestNetworkSlot,
+      slotDurationMs,
+      nowMs,
+      previousDisplayedSlot: slotAnchorRef.current.rpcSlot > 0
+        ? estimateCurrentSlot(slotAnchorRef.current, nowMs)
+        : undefined,
+    });
+    slotAnchorRef.current = nextAnchor;
+    setProjectedSlotEstimate(estimateCurrentSlot(nextAnchor, nowMs));
+  }, [validatorStats.currentSlot, slotDurationMs]);
 
   useEffect(() => {
+    const tickIntervalMs = Math.max(100, Math.round(slotDurationMs));
+
     const interval = setInterval(() => {
-      const baseline = projectionBaselineRef.current;
-
-      if (!baseline.timestamp || baseline.slot <= 0) {
+      const anchor = slotAnchorRef.current;
+      if (anchor.rpcSlot <= 0) {
         return;
       }
 
-      const elapsed = Date.now() - baseline.timestamp;
-      if (elapsed < SLOT_INTERVAL_MS) {
-        return;
-      }
-
-      const delta = Math.floor(elapsed / SLOT_INTERVAL_MS);
-      if (delta <= 0) {
-        return;
-      }
-
-      setProjectedSlotEstimate((prev) => {
-        // Clamp the projection so we never leap ahead more than the allowed buffer.
-        const clampedProjection = Math.min(
-          baseline.slot + delta,
-          baseline.slot + MAX_SLOT_PROJECTION_DELTA
-        );
-
-        if (clampedProjection <= prev) {
-          return prev;
-        }
-
-        // Advance the baseline in lockstep with the projection so future deltas stay accurate.
-        projectionBaselineRef.current = {
-          slot: clampedProjection,
-          timestamp:
-            baseline.timestamp +
-            (clampedProjection - baseline.slot) * SLOT_INTERVAL_MS,
-        };
-
-        return clampedProjection;
-      });
-    }, SLOT_INTERVAL_MS);
+      const estimated = estimateCurrentSlot(anchor, performance.now());
+      setProjectedSlotEstimate((prev) => (estimated > prev ? estimated : prev));
+    }, tickIntervalMs);
 
     return () => clearInterval(interval);
-  }, []);
+  }, [slotDurationMs]);
 
   const validatorVoteAccount = VALIDATOR_VOTE_ACCOUNT.toBase58();
   const validatorUrl = process.env.NEXT_PUBLIC_VALIDATOR_URL;
 
-  const effectiveSlot = Math.max(projectedSlotEstimate, currentNetworkSlot);
+  const effectiveSlot =
+    projectedSlotEstimate > 0
+      ? projectedSlotEstimate
+      : (validatorStats.currentSlot ?? 0);
 
   const upcomingLeaderSlots = validatorStats.upcomingLeaderSlots;
 
@@ -134,7 +127,7 @@ export default function NetworkStats() {
     return Math.max(nextScheduledSlot - effectiveSlot, 0);
   }, [nextScheduledSlot, effectiveSlot]);
 
-  const nextLeaderCountdownLabel = useMemo(() => {
+  const nextLeaderEtaLabel = useMemo(() => {
     if (slotsUntilNextLeader === null) {
       return "TBD";
     }
@@ -143,7 +136,15 @@ export default function NetworkStats() {
       return "N/A";
     }
 
-    return `${formatNumber(slotsUntilNextLeader)} slots`;
+    return formatSlotDurationEstimate(slotsUntilNextLeader * slotDurationMs);
+  }, [slotsUntilNextLeader, slotDurationMs]);
+
+  const nextLeaderSlotsLabel = useMemo(() => {
+    if (slotsUntilNextLeader === null || !Number.isFinite(slotsUntilNextLeader)) {
+      return null;
+    }
+
+    return `${formatNumber(slotsUntilNextLeader)} ${slotsUntilNextLeader === 1 ? "slot" : "slots"}`;
   }, [slotsUntilNextLeader]);
 
   const hasReachedScheduledSlot =
@@ -157,7 +158,7 @@ export default function NetworkStats() {
       return;
     }
 
-    const now = Date.now();
+    const now = performance.now();
     const lastAttempt = refreshAttemptRef.current;
 
     if (
@@ -260,19 +261,26 @@ export default function NetworkStats() {
             ) : isValidatorError ? (
               <span className="text-tertiary">N/A</span>
             ) : (
-              <div className="flex w-full items-center gap-x-3 gap-y-2">
-                <span className="whitespace-nowrap leading-none">
-                  {nextLeaderCountdownLabel}
+              <div className="flex w-full flex-col items-start gap-y-2 min-w-0">
+                <span className="whitespace-nowrap leading-none tabular-nums">
+                  {nextLeaderEtaLabel}
                 </span>
-                <Badge
-                  className="hidden sm:inline-flex ml-auto flex-shrink-0"
-                  color="rgb(173, 185, 210)"
-                  value={
-                    nextScheduledSlot === null
-                      ? "TBD"
-                      : formatNumber(nextScheduledSlot)
-                  }
-                />
+                <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                  {nextLeaderSlotsLabel && (
+                    <span className="whitespace-nowrap leading-none text-xs text-tertiary font-mono tabular-nums">
+                      {nextLeaderSlotsLabel}
+                    </span>
+                  )}
+                  <Badge
+                    className="hidden sm:inline-flex flex-shrink-0 tabular-nums !text-xs !py-0.5"
+                    color="rgb(173, 185, 210)"
+                    value={
+                      nextScheduledSlot === null
+                        ? "TBD"
+                        : formatNumber(nextScheduledSlot)
+                    }
+                  />
+                </div>
               </div>
             )}
           </StatCard>

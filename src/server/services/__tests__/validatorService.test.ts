@@ -1,0 +1,198 @@
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Keypair, type Connection } from "@solana/web3.js";
+import {
+  calculateSlotDurationMs,
+  DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS,
+  MAX_VALID_SLOT_DURATION_MS,
+  MIN_VALID_SLOT_DURATION_MS,
+  ValidatorService,
+} from "@/server/services/validatorService";
+
+describe("calculateSlotDurationMs", () => {
+  it("computes ~200ms post-Alpenglow slot duration across samples", () => {
+    const duration = calculateSlotDurationMs([
+      { numSlots: 286n, samplePeriodSecs: 60 },
+      { numSlots: 285n, samplePeriodSecs: 60 },
+    ]);
+    // 120,000 / 571 = 210.157... -> rounded to 210.2
+    expect(duration).toBe(210.2);
+  });
+
+  it("computes ~400ms pre-Alpenglow slot duration accurately", () => {
+    expect(
+      calculateSlotDurationMs([{ numSlots: 150, samplePeriodSecs: 60 }])
+    ).toBe(400);
+  });
+
+  it("skips malformed/zero samples and falls back to 200ms when empty", () => {
+    expect(calculateSlotDurationMs([])).toBe(
+      DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS
+    );
+    expect(
+      calculateSlotDurationMs([
+        { numSlots: 0n, samplePeriodSecs: 60 },
+        { numSlots: 300n, samplePeriodSecs: 0 },
+        { numSlots: 300n, samplePeriodSecs: Number.NaN },
+      ])
+    ).toBe(DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS);
+
+    expect(
+      calculateSlotDurationMs([
+        { numSlots: 0n, samplePeriodSecs: 60 },
+        { numSlots: 300n, samplePeriodSecs: 60 },
+      ])
+    ).toBe(200);
+  });
+
+  it("clamps extreme values to [50, 1000]", () => {
+    expect(
+      calculateSlotDurationMs([{ numSlots: 10_000n, samplePeriodSecs: 10 }])
+    ).toBe(MIN_VALID_SLOT_DURATION_MS);
+    expect(
+      calculateSlotDurationMs([{ numSlots: 10n, samplePeriodSecs: 60 }])
+    ).toBe(MAX_VALID_SLOT_DURATION_MS);
+  });
+});
+
+describe("ValidatorService", () => {
+  let votePubkey: Keypair;
+  let identityPubkey: Keypair;
+
+  beforeAll(async () => {
+    votePubkey = await Keypair.generate();
+    identityPubkey = await Keypair.generate();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("fetches stats via v3 RPCs, caches slotDurationMs and identity, and compensates server latency", async () => {
+    let perfNow = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => perfNow);
+
+    const mockFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({
+          activated_stake: 123_456.78,
+          total_apy: 7.42,
+          identity: identityPubkey.publicKey.toBase58(),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const getEpochInfo = vi.fn(async () => ({
+      epoch: 1065n,
+      slotIndex: 100n,
+      slotsInEpoch: 432_000n,
+      absoluteSlot: 460_000_100n,
+    }));
+    const getRecentPerformanceSamples = vi.fn(async () => [
+      { numSlots: 286n, samplePeriodSecs: 60 },
+    ]);
+    const getLeaderSchedule = vi.fn(async () => {
+      // Simulate 450ms post-epochInfo RPC latency (~2 slots at 209.8ms)
+      perfNow = 1_450;
+      return {
+        [identityPubkey.publicKey.toBase58()]: [98n, 101n, 102n, 150n, 200n],
+      };
+    });
+
+    const mockConnection = {
+      getEpochInfo,
+      getRecentPerformanceSamples,
+      getLeaderSchedule,
+      getVoteAccounts: vi.fn(),
+    } as unknown as Connection;
+
+    const service = new ValidatorService(mockConnection, votePubkey.publicKey);
+    const first = await service.getOurValidatorInfo();
+
+    expect(first.totalStake).toBe(123_456.78);
+    expect(first.apy).toBe(7.42);
+    expect(first.slotDurationMs).toBe(209.8);
+    // 450ms / 209.8ms = floor(2.14) = 2 slots compensated
+    expect(first.currentSlot).toBe(460_000_102);
+    // Slot index 98, 101, 102 are <= compensated slot index 102; only 150 and 200 remain
+    expect(first.upcomingLeaderSlots).toEqual([460_000_150, 460_000_200]);
+
+    expect(getEpochInfo).toHaveBeenCalledWith("processed");
+    expect(getRecentPerformanceSamples).toHaveBeenCalledTimes(1);
+    expect(getLeaderSchedule).toHaveBeenCalledWith(460_000_100n, {
+      commitment: "processed",
+      identity: identityPubkey.publicKey.toBase58(),
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // Second call within 60s reuses cached slotDurationMs and prefetches leaderSchedule in parallel
+    perfNow = 20_000;
+    mockFetch.mockImplementationOnce(async () => {
+      return new Response(
+        JSON.stringify({
+          activated_stake: 123_500,
+          total_apy: 7.5,
+          identity: identityPubkey.publicKey.toBase58(),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const second = await service.getOurValidatorInfo();
+    expect(second.slotDurationMs).toBe(209.8);
+    expect(getRecentPerformanceSamples).toHaveBeenCalledTimes(1);
+    expect(getLeaderSchedule).toHaveBeenLastCalledWith(null, {
+      commitment: "processed",
+      identity: identityPubkey.publicKey.toBase58(),
+    });
+  });
+
+  it("falls back to connection.getVoteAccounts when StakeWiz fails", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(
+        new Error("StakeWiz down")
+      );
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const mockConnection = {
+        getEpochInfo: vi.fn(async () => ({
+          epoch: 1065n,
+          slotIndex: 10n,
+          slotsInEpoch: 432_000n,
+          absoluteSlot: 460_000_010n,
+        })),
+        getRecentPerformanceSamples: vi.fn(async () => [
+          { numSlots: 300n, samplePeriodSecs: 60 },
+        ]),
+        getVoteAccounts: vi.fn(async () => ({
+          current: [
+            {
+              votePubkey: votePubkey.publicKey.toBase58(),
+              nodePubkey: identityPubkey.publicKey.toBase58(),
+              activatedStake: 50_000_000_000_000n,
+            },
+          ],
+          delinquent: [],
+        })),
+        getLeaderSchedule: vi.fn(async () => ({
+          [identityPubkey.publicKey.toBase58()]: [40n, 41n],
+        })),
+      } as unknown as Connection;
+
+      const service = new ValidatorService(mockConnection, votePubkey.publicKey);
+      const promise = service.getOurValidatorInfo();
+      await vi.runAllTimersAsync();
+      const result = await promise;
+
+      expect(result.totalStake).toBe(50_000);
+      expect(result.apy).toBe(0);
+      expect(result.slotDurationMs).toBe(200);
+      expect(result.currentSlot).toBe(460_000_010);
+      expect(result.upcomingLeaderSlots).toEqual([460_000_040, 460_000_041]);
+      expect(mockConnection.getVoteAccounts).toHaveBeenCalledWith("finalized");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

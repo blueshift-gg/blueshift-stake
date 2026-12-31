@@ -1,4 +1,4 @@
-import { LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { lamportsToSol } from "./solana";
 
 const DEFAULT_LOCALE = "en-US";
 
@@ -55,16 +55,90 @@ export const formatSol = (
   });
 };
 
-// Converts lamports to SOL and applies the SOL formatter.
+// Converts lamports (number or bigint) to SOL and applies the SOL formatter.
 export const formatLamports = (
-  lamports: number,
+  lamports: number | bigint,
   decimals: number = 4,
   options: Intl.NumberFormatOptions = {}
 ): string => {
-  const numeric = Number.isFinite(lamports) ? lamports : 0;
-  const solValue = numeric / LAMPORTS_PER_SOL;
+  const solValue =
+    typeof lamports === "bigint"
+      ? lamportsToSol(lamports)
+      : Number.isFinite(lamports)
+        ? lamportsToSol(lamports)
+        : 0;
 
   return formatSol(solValue, decimals, options);
+};
+
+interface DurationInput {
+  hours?: number;
+  minutes?: number;
+  seconds?: number;
+}
+
+type DurationFormatConstructor = new (
+  locales?: string | string[],
+  options?: { style?: "long" | "short" | "narrow" | "digital" }
+) => { format: (duration: DurationInput) => string };
+
+const getNarrowDurationFormatter = () => {
+  const Ctor = (
+    Intl as typeof Intl & { DurationFormat?: DurationFormatConstructor }
+  ).DurationFormat;
+
+  if (typeof Ctor !== "function") {
+    return null;
+  }
+
+  return new Ctor(DEFAULT_LOCALE, { style: "narrow" });
+};
+
+const formatDurationParts = (parts: DurationInput): string => {
+  const formatter = getNarrowDurationFormatter();
+  if (formatter) {
+    return formatter.format(parts);
+  }
+
+  const tokens: string[] = [];
+  if (parts.hours) tokens.push(`${parts.hours}h`);
+  if (parts.minutes) tokens.push(`${parts.minutes}m`);
+  if (parts.seconds) tokens.push(`${parts.seconds}s`);
+  return tokens.join(" ");
+};
+
+// Formats an estimated leader-slot wait time in milliseconds for compact UI display.
+export const formatSlotDurationEstimate = (ms: number): string => {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "Now";
+  }
+
+  if (ms < 1_000) {
+    return "< 1s";
+  }
+
+  const totalSeconds = Math.round(ms / 1_000);
+  if (totalSeconds <= 0) {
+    return "< 1s";
+  }
+
+  if (totalSeconds < 60) {
+    return `~${formatDurationParts({ seconds: totalSeconds })}`;
+  }
+
+  if (totalSeconds < 3_600) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `~${formatDurationParts(
+      seconds > 0 ? { minutes, seconds } : { minutes }
+    )}`;
+  }
+
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  return `~${formatDurationParts(
+    minutes > 0 ? { hours, minutes } : { hours }
+  )}`;
 };
 
 // Formats a numeric value as a percentage string with clamped precision.
