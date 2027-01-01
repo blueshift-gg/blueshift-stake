@@ -1,7 +1,21 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  Keypair,
+  MessageV1,
+  PublicKey,
+  VersionedTransaction,
+} from "@solana/web3.js";
 import type { AppRouter } from "@/server/routers/_app";
-import type { PreparedTransactionResult } from "@/server/services/stakingService";
+import {
+  DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+  DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+  LOADED_ACCOUNTS_PAGE_SIZE,
+  MAX_PRIORITY_FEE_LAMPORTS,
+  MIN_PRIORITY_FEE_LAMPORTS,
+  type PreparedTransactionResult,
+} from "@/server/services/stakingService";
+import { decodeBase64 } from "@/utils/solana";
 import {
   airdropAndConfirm,
   getDelegationInfo,
@@ -11,6 +25,7 @@ import {
   startLocalValidator,
   waitForCreditsSync,
   waitForEpoch,
+  waitForSafeEpochWindow,
   type LocalValidatorHandle,
 } from "../helpers/validator";
 
@@ -89,13 +104,59 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
     await airdropAndConfirm(validator.connection, user.publicKey, 20);
     expect((await caller.stake.balance({ address: walletAddress })).balance).toBe(20);
 
+    const assertV1ConfigBounds = (
+      prepared: PreparedTransactionResult,
+      label: string
+    ) => {
+      if (!prepared.success) {
+        throw new Error(`Expected prepared tx success for ${label}: ${prepared.error}`);
+      }
+      const tx = VersionedTransaction.deserialize(
+        decodeBase64(prepared.transaction)
+      );
+      expect(tx.message).toBeInstanceOf(MessageV1);
+      const message = tx.message as MessageV1;
+      if (!message.transactionConfig) {
+        throw new Error(`Expected transactionConfig on v1 tx for ${label}`);
+      }
+      const {
+        computeUnitLimit,
+        loadedAccountsDataSizeLimit,
+        priorityFeeLamports,
+      } = message.transactionConfig;
+      expect(computeUnitLimit).toBeGreaterThan(0);
+      expect(computeUnitLimit).toBeLessThan(DEFAULT_V1_COMPUTE_UNIT_LIMIT);
+      expect(loadedAccountsDataSizeLimit).toBeGreaterThan(0);
+      expect(loadedAccountsDataSizeLimit).toBeLessThan(
+        DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT
+      );
+      expect(loadedAccountsDataSizeLimit! % LOADED_ACCOUNTS_PAGE_SIZE).toBe(0);
+      expect(priorityFeeLamports).toBeDefined();
+      expect(priorityFeeLamports!).toBeGreaterThanOrEqual(
+        MIN_PRIORITY_FEE_LAMPORTS
+      );
+      expect(priorityFeeLamports!).toBeLessThanOrEqual(MAX_PRIORITY_FEE_LAMPORTS);
+      expect(
+        message.compiledInstructions.some((ix) =>
+          message.staticAccountKeys[ix.programIdIndex].equals(
+            ComputeBudgetProgram.programId
+          )
+        )
+      ).toBe(false);
+    };
+
     const submitPrepared = (
       prepare: () => Promise<PreparedTransactionResult>,
       expectedVersion: "v1" | "legacy",
-      mutatePriorityFee = false
+      mutatePriorityFee = false,
+      label?: string
     ) =>
       retryOnEpochRewardsActive(async () => {
+        await waitForSafeEpochWindow(validator.connection);
         const prepared = await prepare();
+        if (expectedVersion === "v1" && label) {
+          assertV1ConfigBounds(prepared, label);
+        }
         await signSendAndConfirm({
           connection: validator.connection,
           prepared,
@@ -106,7 +167,7 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
         return prepared;
       });
 
-    // 1. Stake #1 (txv1, 3 SOL) with wallet-injected priorityFeeLamports
+    // 1. Stake #1 (txv1, 3 SOL) — land unmutated with backend-set v1 config
     const prepStake1 = await submitPrepared(
       () =>
         caller.stake.prepareStakeTransaction({
@@ -115,7 +176,8 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
           transactionVersion: "v1",
         }),
       "v1",
-      true
+      false,
+      "stake"
     );
     if (!prepStake1.success || !prepStake1.stakeAccount) {
       throw new Error("Expected stakeAccount on prepareStakeTransaction #1");
@@ -201,15 +263,19 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
     ).toBe(false);
 
     // 5. Wait for creditsObserved sync, then Active + Active Merge (txv1)
-    await submitPrepared(async () => {
-      await waitForCreditsSync(validator.connection, [stake1Pubkey, stake2Pubkey]);
-      return caller.stake.prepareMergeStakeTransaction({
-        walletAddress,
-        sourceStakeAddress: stake2Address,
-        destinationStakeAddress: stake1Address,
-        transactionVersion: "v1",
-      });
-    }, "v1");
+    await waitForCreditsSync(validator.connection, [stake1Pubkey, stake2Pubkey]);
+    await submitPrepared(
+      () =>
+        caller.stake.prepareMergeStakeTransaction({
+          walletAddress,
+          sourceStakeAddress: stake2Address,
+          destinationStakeAddress: stake1Address,
+          transactionVersion: "v1",
+        }),
+      "v1",
+      false,
+      "merge"
+    );
     expect(
       await validator.connection.getAccountInfo(stake2Pubkey, "finalized")
     ).toBeNull();
@@ -219,7 +285,7 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
     expect(afterMerge.map((p) => p.address)).toEqual([stake1Address]);
     expect(afterMerge[0].amountStaked).toBeGreaterThan(4.9);
 
-    // 6. Partial splitWithSeed + deactivate (txv1, 1.5 SOL)
+    // 6. Partial splitWithSeed + deactivate (txv1, 1.5 SOL) — land unmutated with backend-set v1 config
     await submitPrepared(
       () =>
         caller.stake.prepareDeactivateStakeTransaction({
@@ -229,7 +295,8 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
           transactionVersion: "v1",
         }),
       "v1",
-      true
+      false,
+      "deactivate"
     );
     const afterSplit1 = await caller.stake.poolsByAuthority({
       stakingAuthority: walletAddress,
@@ -266,7 +333,7 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
     }
     const remainder2Pubkey = new PublicKey(remainder2Address);
 
-    // 8. Full deactivate of remainder #2 (legacy)
+    // 8. Full deactivate of remainder #2 (v1) with wallet priorityFeeLamports override
     const rem2Active = await caller.stake.pool({ address: remainder2Address });
     await submitPrepared(
       () =>
@@ -274,9 +341,11 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
           walletAddress,
           stakeAccountAddress: remainder2Address,
           withdrawAmount: rem2Active.delegatedStake,
-          transactionVersion: "legacy",
+          transactionVersion: "v1",
         }),
-      "legacy"
+      "v1",
+      true,
+      "deactivate-full"
     );
     // With --slots-per-epoch 32, finalized deactivation may already cross into deactivationEpoch + 1 ("inactive").
     expect(["deactivating", "inactive"]).toContain(
@@ -327,7 +396,9 @@ describe("On-chain integration (appRouter + Agave solana-test-validator)", () =>
           stakeAccountAddress: stake1Address,
           transactionVersion: "v1",
         }),
-      "v1"
+      "v1",
+      false,
+      "withdraw"
     );
     expect(
       await validator.connection.getAccountInfo(stake1Pubkey, "finalized")

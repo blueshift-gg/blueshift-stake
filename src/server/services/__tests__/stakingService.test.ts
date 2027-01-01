@@ -1,18 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  ComputeBudgetInstruction,
+  ComputeBudgetProgram,
   Message,
   MessageV1,
   PublicKey,
   StakeProgram,
   SYSVAR_STAKE_HISTORY_PUBKEY,
+  TransactionMessage,
   VersionedTransaction,
   type AccountInfo,
   type Connection,
   type GetProgramAccountsConfig,
 } from "@solana/web3.js";
 import {
+  DEFAULT_PRIORITY_FEE_LAMPORTS,
   DEFAULT_V1_COMPUTE_UNIT_LIMIT,
   DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+  MAX_COMPUTE_UNIT_LIMIT,
+  MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+  MAX_PRIORITY_FEE_LAMPORTS,
+  MIN_PRIORITY_FEE_LAMPORTS,
   ServerStakingService,
 } from "@/server/services/stakingService";
 import { decodeBase64 } from "@/utils/solana";
@@ -99,6 +107,8 @@ function makeMockConnection(
   options: {
     stakeHistory?: Uint8Array;
     getProgramAccounts?: Connection["getProgramAccounts"];
+    simulateTransaction?: () => Promise<unknown>;
+    getRecentPrioritizationFees?: () => Promise<unknown>;
   } = {}
 ): Connection {
   const getAccountInfo = vi.fn(async (pubkey: PublicKey) => {
@@ -124,6 +134,20 @@ function makeMockConnection(
       blockhash: RECENT_BLOCKHASH,
       lastValidBlockHeight: 350_000_000n,
     })),
+    simulateTransaction:
+      options.simulateTransaction ??
+      vi.fn(async () => ({
+        context: { slot: 460_000_100n },
+        value: {
+          err: null,
+          logs: [],
+          unitsConsumed: 25_000n,
+          loadedAccountsDataSize: 233_000,
+        },
+      })),
+    getRecentPrioritizationFees:
+      options.getRecentPrioritizationFees ??
+      vi.fn(async () => [{ slot: 1n, prioritizationFee: 0n }]),
     getProgramAccounts: options.getProgramAccounts ?? vi.fn(async () => []),
     getAccountInfo,
     getMultipleAccountsInfo: vi.fn(async (pubkeys: PublicKey[]) =>
@@ -619,6 +643,32 @@ describe("ServerStakingService", () => {
   });
 
   describe("transaction wire envelopes (txv1 default vs legacy fallback)", () => {
+    const prepareStake = async (
+      connOptions: Parameters<typeof makeMockConnection>[1] = {},
+      transactionVersion?: "v1" | "legacy"
+    ) => {
+      const conn = makeMockConnection({}, connOptions);
+      const res = await new ServerStakingService(
+        conn,
+        TEST_VOTER
+      ).createStakeTransaction({
+        walletAddress: TEST_STAKER.toBase58(),
+        amount: 1.5,
+        transactionVersion,
+      });
+      return { conn, res };
+    };
+
+    const decodeLegacyComputeBudget = (tx: VersionedTransaction) => {
+      const ixs = TransactionMessage.decompile(tx.message).instructions;
+      return {
+        ixs,
+        units: ComputeBudgetInstruction.decodeSetComputeUnitLimit(ixs[0]).units,
+        microLamports: ComputeBudgetInstruction.decodeSetComputeUnitPrice(ixs[1])
+          .microLamports,
+      };
+    };
+
     it("rejects stake below minimum and produces single-signer 0x81 v1 delegate envelopes by default", async () => {
       const service = new ServerStakingService(makeMockConnection(), TEST_VOTER);
 
@@ -632,13 +682,33 @@ describe("ServerStakingService", () => {
       ).toBe(false);
 
       for (const transactionVersion of [undefined, "v1"] as const) {
-        const res = await service.createStakeTransaction({
-          walletAddress: TEST_STAKER.toBase58(),
-          amount: 1.5,
-          transactionVersion,
-        });
+        const { conn, res } = await prepareStake({}, transactionVersion);
         expect(res.success).toBe(true);
         if (!res.success) continue;
+
+        expect(conn.getRecentPrioritizationFees).toHaveBeenCalledWith();
+        const simulateCall = (conn.simulateTransaction as ReturnType<typeof vi.fn>)
+          .mock.calls[0];
+        const provisionalTx = simulateCall[0] as VersionedTransaction;
+        expect(simulateCall[1]).toEqual({
+          sigVerify: false,
+          replaceRecentBlockhash: true,
+        });
+        expect(provisionalTx.version).toBe(1);
+        expect(provisionalTx.message).toBeInstanceOf(MessageV1);
+        const provisionalMsg = provisionalTx.message as MessageV1;
+        expect(provisionalMsg.staticAccountKeys[0].equals(TEST_STAKER)).toBe(true);
+        expect(provisionalMsg.transactionConfig).toEqual({
+          computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT,
+          loadedAccountsDataSizeLimit: MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+        });
+        expect(
+          provisionalMsg.compiledInstructions.some((ix) =>
+            provisionalMsg.staticAccountKeys[ix.programIdIndex].equals(
+              ComputeBudgetProgram.programId
+            )
+          )
+        ).toBe(false);
 
         expect(res.blockhash).toBe(RECENT_BLOCKHASH);
         expect(res.lastValidBlockHeight).toBe(350_000_000);
@@ -651,9 +721,17 @@ describe("ServerStakingService", () => {
         expect(message.header.numRequiredSignatures).toBe(1);
         expect(message.staticAccountKeys[0].equals(TEST_STAKER)).toBe(true);
         expect(message.transactionConfig).toEqual({
-          computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
-          loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+          computeUnitLimit: 30_000,
+          loadedAccountsDataSizeLimit: 294_912,
+          priorityFeeLamports: MIN_PRIORITY_FEE_LAMPORTS,
         });
+        expect(
+          message.compiledInstructions.some((ix) =>
+            message.staticAccountKeys[ix.programIdIndex].equals(
+              ComputeBudgetProgram.programId
+            )
+          )
+        ).toBe(false);
         const stakePubkey = new PublicKey(res.stakeAccount!);
         expect(
           getRequiredSignerKeys(tx).some((key) => key.equals(stakePubkey))
@@ -667,27 +745,48 @@ describe("ServerStakingService", () => {
       }
     });
 
-    it("emits single-signer legacy wire envelopes for createStake and partial deactivate", async () => {
-      const service = new ServerStakingService(
-        makeMockConnection({ [TEST_STAKE_A.toBase58()]: ACTIVE_FIVE_SOL_INFO }),
-        TEST_VOTER
+    it("emits single-signer legacy wire envelopes with matching ComputeBudget instructions", async () => {
+      const conn = makeMockConnection(
+        { [TEST_STAKE_A.toBase58()]: ACTIVE_FIVE_SOL_INFO },
+        {
+          // Unsorted order including 90_000n vs 1_000_000n catches missing or lexicographical sorting.
+          getRecentPrioritizationFees: vi.fn(async () => [
+            { slot: 1n, prioritizationFee: 2_000_000n },
+            { slot: 2n, prioritizationFee: 0n },
+            { slot: 3n, prioritizationFee: 1_000_000n },
+            { slot: 4n, prioritizationFee: 90_000n },
+          ]),
+        }
       );
+      const service = new ServerStakingService(conn, TEST_VOTER);
 
-      const results = [
-        await service.createStakeTransaction({
-          walletAddress: TEST_STAKER.toBase58(),
-          amount: 1.5,
-          transactionVersion: "legacy",
-        }),
-        await service.deactivateStakeTransaction({
-          walletAddress: TEST_STAKER.toBase58(),
-          stakeAccountAddress: TEST_STAKE_A.toBase58(),
-          withdrawAmount: 2,
-          transactionVersion: "legacy",
-        }),
+      const cases = [
+        {
+          res: await service.createStakeTransaction({
+            walletAddress: TEST_STAKER.toBase58(),
+            amount: 1.5,
+            transactionVersion: "legacy",
+          }),
+          expectedInstructionCount: 5, // 2 ComputeBudget + 3 createAccountWithSeed/delegate
+        },
+        {
+          res: await service.deactivateStakeTransaction({
+            walletAddress: TEST_STAKER.toBase58(),
+            stakeAccountAddress: TEST_STAKE_A.toBase58(),
+            withdrawAmount: 2,
+            transactionVersion: "legacy",
+          }),
+          expectedInstructionCount: 6, // 2 ComputeBudget + 4 splitWithSeed/deactivate
+        },
       ];
 
-      for (const res of results) {
+      expect(conn.getRecentPrioritizationFees).toHaveBeenCalledWith();
+      expect(conn.simulateTransaction).toHaveBeenCalledWith(
+        expect.any(VersionedTransaction),
+        { sigVerify: false, replaceRecentBlockhash: true }
+      );
+
+      for (const { res, expectedInstructionCount } of cases) {
         expect(res.success).toBe(true);
         if (!res.success) continue;
         const wireBytes = decodeBase64(res.transaction);
@@ -698,7 +797,204 @@ describe("ServerStakingService", () => {
         expect(tx.message).toBeInstanceOf(Message);
         expect(tx.message.header.numRequiredSignatures).toBe(1);
         expect(tx.message.staticAccountKeys[0].equals(TEST_STAKER)).toBe(true);
+        // Sorted [0, 90_000, 1_000_000, 2_000_000] -> p75 is 1_000_000 microLamports/CU (30_000 lamports at 30_000 CU)
+        const { ixs, units, microLamports } = decodeLegacyComputeBudget(tx);
+        expect(ixs).toHaveLength(expectedInstructionCount);
+        expect(ixs[0].programId.equals(ComputeBudgetProgram.programId)).toBe(true);
+        expect(ixs[1].programId.equals(ComputeBudgetProgram.programId)).toBe(true);
+        expect(units).toBe(30_000);
+        expect(microLamports).toBe(1_000_000n);
+        expect(
+          ixs
+            .slice(2)
+            .some((ix) => ix.programId.equals(ComputeBudgetProgram.programId))
+        ).toBe(false);
+        expect(ixs[ixs.length - 1].programId.equals(StakeProgram.programId)).toBe(
+          true
+        );
       }
+    });
+
+    it("sizes CU (+20% vs +2,000), rounds loaded bytes to next 32 KiB page + 1, and clamps limits and fees", async () => {
+      // Low CU: uses units + 2_000 margin; exact 32 KiB boundary (65_536) gets +2 pages; high fee clamps at MAX_PRIORITY_FEE_LAMPORTS
+      const lowCuOpts = {
+        simulateTransaction: vi.fn(async () => ({
+          context: { slot: 1n },
+          value: {
+            err: null,
+            logs: [],
+            unitsConsumed: 5_000n,
+            loadedAccountsDataSize: 65_536, // exactly 2 * 32 KiB
+          },
+        })),
+        getRecentPrioritizationFees: vi.fn(async () => [
+          { slot: 1n, prioritizationFee: 100_000_000n },
+        ]),
+      };
+      const lowV1 = await prepareStake(lowCuOpts, "v1");
+      expect(lowV1.res.success).toBe(true);
+      if (lowV1.res.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(lowV1.res.transaction));
+        expect((tx.message as MessageV1).transactionConfig).toEqual({
+          computeUnitLimit: 7_000,
+          loadedAccountsDataSizeLimit: 131_072, // (2 + 2) * 32 KiB
+          priorityFeeLamports: MAX_PRIORITY_FEE_LAMPORTS,
+        });
+      }
+
+      // Legacy clamp parity: 500_000n lamports over 7_000 CU -> floor(500_000 * 1_000_000 / 7_000)
+      const lowLegacy = await prepareStake(lowCuOpts, "legacy");
+      expect(lowLegacy.res.success).toBe(true);
+      if (lowLegacy.res.success) {
+        const tx = VersionedTransaction.deserialize(
+          decodeBase64(lowLegacy.res.transaction)
+        );
+        const { units, microLamports } = decodeLegacyComputeBudget(tx);
+        expect(units).toBe(7_000);
+        expect(microLamports).toBe(71_428_571n);
+      }
+
+      // One byte below 32 KiB boundary (65_535 -> 3 * 32 KiB); unsorted zeros keep zeros in p75 -> MIN_PRIORITY_FEE_LAMPORTS
+      const maxRes = (
+        await prepareStake({
+          simulateTransaction: vi.fn(async () => ({
+            context: { slot: 1n },
+            value: {
+              err: null,
+              logs: [],
+              unitsConsumed: 1_300_000n,
+              loadedAccountsDataSize: 65_535,
+            },
+          })),
+          getRecentPrioritizationFees: vi.fn(async () => [
+            { slot: 1n, prioritizationFee: 10_000_000n },
+            { slot: 2n, prioritizationFee: 0n },
+            { slot: 3n, prioritizationFee: 0n },
+            { slot: 4n, prioritizationFee: 0n },
+          ]),
+        })
+      ).res;
+      expect(maxRes.success).toBe(true);
+      if (maxRes.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(maxRes.transaction));
+        expect((tx.message as MessageV1).transactionConfig).toEqual({
+          computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT,
+          loadedAccountsDataSizeLimit: 98_304, // (floor(65_535 / 32_768) + 2) * 32_768 = 3 * 32 KiB
+          priorityFeeLamports: MIN_PRIORITY_FEE_LAMPORTS,
+        });
+      }
+
+      // Loaded bytes clamp at MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT and BigInt ceil rounding on p75 * CU / 1_000_000
+      const ceilRes = (
+        await prepareStake({
+          simulateTransaction: vi.fn(async () => ({
+            context: { slot: 1n },
+            value: {
+              err: null,
+              logs: [],
+              unitsConsumed: 25_000n, // -> 30_000 CU
+              loadedAccountsDataSize: MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+            },
+          })),
+          getRecentPrioritizationFees: vi.fn(async () => [
+            { slot: 1n, prioritizationFee: 200_001n }, // 200_001 * 30_000 / 1_000_000 = 6000.03 -> 6001
+          ]),
+        })
+      ).res;
+      expect(ceilRes.success).toBe(true);
+      if (ceilRes.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(ceilRes.transaction));
+        expect((tx.message as MessageV1).transactionConfig).toEqual({
+          computeUnitLimit: 30_000,
+          loadedAccountsDataSizeLimit: MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+          priorityFeeLamports: 6_001n,
+        });
+      }
+    });
+
+    it("falls back to defaults when simulation or fee RPC throws, omits fields, or returns zeros", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const throwingOpts = {
+        simulateTransaction: vi.fn(async () => {
+          throw new Error("RPC timeout");
+        }),
+        getRecentPrioritizationFees: vi.fn(async () => {
+          throw new Error("fees unavailable");
+        }),
+      };
+
+      const throwV1 = (await prepareStake(throwingOpts, "v1")).res;
+      expect(throwV1.success).toBe(true);
+      if (throwV1.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(throwV1.transaction));
+        expect((tx.message as MessageV1).transactionConfig).toEqual({
+          computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+          loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+          priorityFeeLamports: DEFAULT_PRIORITY_FEE_LAMPORTS,
+        });
+      }
+
+      const throwLegacy = (await prepareStake(throwingOpts, "legacy")).res;
+      expect(throwLegacy.success).toBe(true);
+      if (throwLegacy.success) {
+        const tx = VersionedTransaction.deserialize(
+          decodeBase64(throwLegacy.transaction)
+        );
+        const { units, microLamports } = decodeLegacyComputeBudget(tx);
+        expect(units).toBe(DEFAULT_V1_COMPUTE_UNIT_LIMIT);
+        expect(microLamports).toBe(
+          (DEFAULT_PRIORITY_FEE_LAMPORTS * 1_000_000n) /
+            BigInt(DEFAULT_V1_COMPUTE_UNIT_LIMIT)
+        );
+      }
+      expect(warnSpy).toHaveBeenCalledTimes(4);
+
+      for (const simValue of [
+        { err: null, logs: [] },
+        { err: null, logs: [], unitsConsumed: 0n, loadedAccountsDataSize: 0 },
+      ]) {
+        const res = (
+          await prepareStake({
+            simulateTransaction: vi.fn(async () => ({
+              context: { slot: 1n },
+              value: simValue,
+            })),
+            getRecentPrioritizationFees: vi.fn(async () => []),
+          })
+        ).res;
+        expect(res.success).toBe(true);
+        if (res.success) {
+          const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+          expect((tx.message as MessageV1).transactionConfig).toEqual({
+            computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+            loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+            priorityFeeLamports: DEFAULT_PRIORITY_FEE_LAMPORTS,
+          });
+        }
+      }
+    });
+
+    it("fails fast with formatted bigint error on both v1 and legacy when simulation returns value.err", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const failingOpts = {
+        simulateTransaction: vi.fn(async () => ({
+          context: { slot: 1n },
+          value: {
+            err: { InstructionError: [2n, { Custom: 16n }] },
+            logs: [],
+          },
+        })),
+      };
+
+      for (const transactionVersion of ["v1", "legacy"] as const) {
+        const { res } = await prepareStake(failingOpts, transactionVersion);
+        expect(res.success).toBe(false);
+        if (!res.success) {
+          expect(res.error).toContain("Transaction simulation failed:");
+          expect(res.error).toContain('"Custom":"16"');
+        }
+      }
+      expect(errorSpy).toHaveBeenCalledTimes(2);
     });
   });
 });

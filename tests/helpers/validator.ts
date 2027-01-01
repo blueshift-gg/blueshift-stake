@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
+  ComputeBudgetInstruction,
   ComputeBudgetProgram,
   Connection,
   Keypair,
@@ -683,16 +684,24 @@ export async function signSendAndConfirm(params: {
       tx = new VersionedTransaction(
         decompiled.compileToV1Message({
           ...config,
-          priorityFeeLamports: 5_000n,
+          priorityFeeLamports: 10_000n,
         })
       );
     } else {
+      const remainingInstructions = decompiled.instructions.filter(
+        (ix) =>
+          !(
+            ix.programId.equals(ComputeBudgetProgram.programId) &&
+            ComputeBudgetInstruction.decodeInstructionType(ix) ===
+              "SetComputeUnitPrice"
+          )
+      );
       const withFee = new TransactionMessage({
         payerKey: decompiled.payerKey,
         recentBlockhash: decompiled.recentBlockhash,
         instructions: [
           ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1_000 }),
-          ...decompiled.instructions,
+          ...remainingInstructions,
         ],
       });
       tx = new VersionedTransaction(withFee.compileToLegacyMessage());

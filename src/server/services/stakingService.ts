@@ -1,5 +1,6 @@
 import {
   Authorized,
+  ComputeBudgetProgram,
   Connection,
   Lockup,
   PublicKey,
@@ -8,6 +9,7 @@ import {
   SYSVAR_STAKE_HISTORY_PUBKEY,
   TransactionMessage,
   VersionedTransaction,
+  type Blockhash,
   type GetProgramAccountsConfig,
   type StakeAccountMeta,
   type TransactionInstruction,
@@ -20,6 +22,7 @@ import {
 } from "@/server/utils/stakeActivation";
 import {
   encodeBase64,
+  formatTransactionError,
   lamportsToSol,
   MINIMUM_STAKE_SOL,
   solToLamports,
@@ -28,9 +31,86 @@ import {
 
 const WRAPPED_SOL_MINT_ADDRESS = "So11111111111111111111111111111111111111112";
 const WRAPPED_SOL_PRICE_ENDPOINT = `https://lite-api.jup.ag/price/v3?ids=${WRAPPED_SOL_MINT_ADDRESS}`;
+const PLACEHOLDER_BLOCKHASH = "11111111111111111111111111111111" as Blockhash;
 
-export const DEFAULT_V1_COMPUTE_UNIT_LIMIT = 100_000;
+export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
+export const MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 67_108_864; // 64 MiB
+export const LOADED_ACCOUNTS_PAGE_SIZE = 32_768; // 32 KiB
+export const DEFAULT_V1_COMPUTE_UNIT_LIMIT = 50_000;
 export const DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 524_288; // 512 KiB (Core BPF Stake ELF + sysvars is ~233 KiB)
+export const MIN_PRIORITY_FEE_LAMPORTS = 5_000n;
+export const MAX_PRIORITY_FEE_LAMPORTS = 500_000n;
+export const DEFAULT_PRIORITY_FEE_LAMPORTS = 5_000n;
+
+function computeComputeUnitLimit(unitsConsumed?: bigint | number): number {
+  if (unitsConsumed === undefined) {
+    return DEFAULT_V1_COMPUTE_UNIT_LIMIT;
+  }
+  const units = Number(unitsConsumed);
+  if (!Number.isFinite(units) || units <= 0) {
+    return DEFAULT_V1_COMPUTE_UNIT_LIMIT;
+  }
+  return Math.min(
+    MAX_COMPUTE_UNIT_LIMIT,
+    Math.max(Math.ceil(units * 1.2), Math.ceil(units) + 2_000)
+  );
+}
+
+function computeLoadedAccountsDataSizeLimit(
+  loadedBytes?: number | bigint
+): number {
+  if (loadedBytes === undefined) {
+    return DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT;
+  }
+  const bytes = Number(loadedBytes);
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT;
+  }
+  return Math.min(
+    MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+    (Math.floor(bytes / LOADED_ACCOUNTS_PAGE_SIZE) + 2) *
+      LOADED_ACCOUNTS_PAGE_SIZE
+  );
+}
+
+function computeP75MicroLamports(
+  samples: ReadonlyArray<{ prioritizationFee: number | bigint }>
+): bigint | null {
+  const values: bigint[] = [];
+  for (const sample of samples) {
+    const fee = sample.prioritizationFee;
+    if (typeof fee === "bigint") {
+      if (fee >= 0n) {
+        values.push(fee);
+      }
+    } else if (Number.isFinite(fee) && fee >= 0) {
+      values.push(BigInt(Math.round(fee)));
+    }
+  }
+  if (values.length === 0) {
+    return null;
+  }
+  values.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return values[Math.min(values.length - 1, Math.ceil(values.length * 0.75) - 1)];
+}
+
+function computePriorityFeeLamports(
+  p75MicroLamports: bigint | null,
+  computeUnitLimit: number
+): bigint {
+  if (p75MicroLamports === null) {
+    return DEFAULT_PRIORITY_FEE_LAMPORTS;
+  }
+  const raw =
+    (p75MicroLamports * BigInt(computeUnitLimit) + 999_999n) / 1_000_000n;
+  if (raw < MIN_PRIORITY_FEE_LAMPORTS) {
+    return MIN_PRIORITY_FEE_LAMPORTS;
+  }
+  if (raw > MAX_PRIORITY_FEE_LAMPORTS) {
+    return MAX_PRIORITY_FEE_LAMPORTS;
+  }
+  return raw;
+}
 
 function generateStakeAccountSeed(prefix: "stake" | "split"): string {
   const randomBytes = new Uint8Array(12);
@@ -639,26 +719,94 @@ export class ServerStakingService {
     lastValidBlockHeight: number;
   }> {
     const version = params.transactionVersion ?? "v1";
-    const { blockhash, lastValidBlockHeight } =
-      await this.connection.getLatestBlockhash("finalized");
+    const provisionalTx = new VersionedTransaction(
+      new TransactionMessage({
+        payerKey: params.payerKey,
+        recentBlockhash: PLACEHOLDER_BLOCKHASH,
+        instructions: params.instructions,
+      }).compileToV1Message({
+        computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT,
+        loadedAccountsDataSizeLimit: MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+      })
+    );
 
-    const baseMessage = new TransactionMessage({
-      payerKey: params.payerKey,
-      recentBlockhash: blockhash,
-      instructions: params.instructions,
-    });
+    const [{ blockhash, lastValidBlockHeight }, simulation, feeSamples] =
+      await Promise.all([
+        this.connection.getLatestBlockhash("finalized"),
+        this.connection
+          .simulateTransaction(provisionalTx, {
+            sigVerify: false,
+            replaceRecentBlockhash: true,
+          })
+          .catch((error) => {
+            console.warn(
+              "Transaction simulation failed, falling back to default resource limits:",
+              error
+            );
+            return null;
+          }),
+        this.connection.getRecentPrioritizationFees().catch((error) => {
+          console.warn(
+            "Failed to fetch recent prioritization fees, falling back to default:",
+            error
+          );
+          return null;
+        }),
+      ]);
+
+    if (simulation?.value.err !== null && simulation?.value.err !== undefined) {
+      throw new Error(
+        `Transaction simulation failed: ${formatTransactionError(simulation.value.err)}`
+      );
+    }
+
+    const computeUnitLimit = computeComputeUnitLimit(
+      simulation?.value.unitsConsumed
+    );
+    const loadedAccountsDataSizeLimit = computeLoadedAccountsDataSizeLimit(
+      simulation?.value.loadedAccountsDataSize
+    );
+    const p75MicroLamports = feeSamples
+      ? computeP75MicroLamports(feeSamples)
+      : null;
+    const priorityFeeLamports = computePriorityFeeLamports(
+      p75MicroLamports,
+      computeUnitLimit
+    );
 
     // In txv1, ComputeBudgetProgram instructions are no-ops and unset limits default to 0.
-    // All four flows contain fixed native System/Stake instructions (~233 KiB incl. Core BPF Stake ELF),
-    // and flat priority fees are unaffected by CU limit headroom.
-    const message =
-      version === "legacy"
-        ? baseMessage.compileToLegacyMessage()
-        : baseMessage.compileToV1Message({
-            computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
-            loadedAccountsDataSizeLimit:
-              DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-          });
+    // On v1, wallets like Phantom also leave transactionConfig unchanged, so set all three fields here.
+    let message;
+    if (version === "legacy") {
+      const legacyMicroLamports =
+        (priorityFeeLamports * 1_000_000n) / BigInt(computeUnitLimit);
+      const legacyInstructions = [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnitLimit }),
+        ...(legacyMicroLamports > 0n
+          ? [
+              ComputeBudgetProgram.setComputeUnitPrice({
+                microLamports: legacyMicroLamports,
+              }),
+            ]
+          : []),
+        ...params.instructions,
+      ];
+      message = new TransactionMessage({
+        payerKey: params.payerKey,
+        recentBlockhash: blockhash,
+        instructions: legacyInstructions,
+      }).compileToLegacyMessage();
+    } else {
+      message = new TransactionMessage({
+        payerKey: params.payerKey,
+        recentBlockhash: blockhash,
+        instructions: params.instructions,
+      }).compileToV1Message({
+        computeUnitLimit,
+        loadedAccountsDataSizeLimit,
+        priorityFeeLamports,
+      });
+    }
     const transaction = new VersionedTransaction(message);
 
     return {
