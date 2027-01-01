@@ -2,13 +2,21 @@
 import CrosshairCorners from "@/components/Crosshair/CrosshairCorners";
 import classNames from "classnames";
 import { anticipate, motion } from "motion/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslations } from "next-intl";
 import { useConnection, useWallet } from "@solana/wallet-adapter";
 import {
   decodeBase64,
-  getMinimumStakeAmount,
+  formatTransactionError,
   isValidSolAmount,
+  MINIMUM_STAKE_SOL,
 } from "@/utils/solana";
 import { trpc } from "@/utils/trpc";
 import {
@@ -42,9 +50,6 @@ export default function StakeWidget() {
     }
   );
   const [amount, setAmount] = useState<string>("");
-  const [isProcessing, setIsProcessing] = useState(false);
-  const inFlightRef = useRef(false);
-  const walletSessionRef = useRef(0);
   const clearTransactionStatus = useCallback(() => {
     setTransactionStatus({ type: null, message: "", link: undefined });
   }, [setTransactionStatus]);
@@ -62,9 +67,21 @@ export default function StakeWidget() {
     supportedTransactionVersions?.has(1) ? "v1" : "legacy";
   const walletAddress = useMemo(() => publicKey?.toBase58() ?? "", [publicKey]);
 
-  useEffect(() => {
-    walletSessionRef.current += 1;
-  }, [connected, walletAddress, signer, supportedTransactionVersions]);
+  const walletSessionKey = useMemo(
+    () => ({ connected, walletAddress, signer, supportedTransactionVersions }),
+    [connected, walletAddress, signer, supportedTransactionVersions]
+  );
+  const activeSessionRef = useRef(walletSessionKey);
+  const inFlightSessionRef = useRef<typeof walletSessionKey | null>(null);
+  const [processingSession, setProcessingSession] = useState<
+    typeof walletSessionKey | null
+  >(null);
+
+  useLayoutEffect(() => {
+    activeSessionRef.current = walletSessionKey;
+  }, [walletSessionKey]);
+
+  const isProcessing = processingSession === walletSessionKey;
 
   const {
     data: balanceData,
@@ -97,7 +114,7 @@ export default function StakeWidget() {
   });
 
   const solPrice = solPriceData?.price ?? 0;
-  const minStakeAmount = getMinimumStakeAmount();
+  const minStakeAmount = MINIMUM_STAKE_SOL;
 
   const { data: stakeAccounts } = trpc.stake.poolsByAuthority.useQuery(
     {
@@ -178,7 +195,7 @@ export default function StakeWidget() {
       onSuccess: (explorerUrl: string) => void,
       fallbackError: string
     ) => {
-      if (inFlightRef.current) {
+      if (inFlightSessionRef.current === walletSessionKey) {
         return;
       }
 
@@ -190,16 +207,16 @@ export default function StakeWidget() {
         return;
       }
 
-      const sessionId = walletSessionRef.current;
+      const session = walletSessionKey;
       let submittedSignature: string | undefined;
 
-      inFlightRef.current = true;
-      setIsProcessing(true);
+      inFlightSessionRef.current = session;
+      setProcessingSession(session);
       clearTransactionStatus();
 
       try {
         const preparation = await prepare();
-        if (walletSessionRef.current !== sessionId) {
+        if (activeSessionRef.current !== session) {
           return;
         }
         if (!preparation.success) {
@@ -218,6 +235,9 @@ export default function StakeWidget() {
           preflightCommitment: "finalized",
         });
         submittedSignature = signature;
+        if (activeSessionRef.current !== session) {
+          return;
+        }
 
         const confirmation = await connection.confirmTransaction(
           {
@@ -227,27 +247,38 @@ export default function StakeWidget() {
           },
           "finalized"
         );
-        if (walletSessionRef.current !== sessionId) {
+        if (activeSessionRef.current !== session) {
           return;
         }
         if (confirmation.value.err) {
           throw new Error(
-            `Transaction failed on-chain: ${JSON.stringify(confirmation.value.err)}`
+            `Transaction failed on-chain: ${formatTransactionError(confirmation.value.err)}`
           );
         }
 
         onSuccess(buildExplorerUrl(signature));
       } catch (error) {
-        if (walletSessionRef.current !== sessionId) {
+        if (activeSessionRef.current !== session) {
           return;
         }
+        // @solana/web3.js v3 rejects confirmTransaction with raw value.err (not Error) on getSignatureStatus races.
+        const isRawTransactionError =
+          Boolean(submittedSignature) &&
+          !(error instanceof Error) &&
+          (typeof error === "string" ||
+            (typeof error === "object" &&
+              error !== null &&
+              !(typeof Event !== "undefined" && error instanceof Event)));
+
         const message =
           submittedSignature &&
           error instanceof TransactionExpiredBlockheightExceededError
             ? "Transaction was submitted, but confirmation timed out. Check Solana Explorer before retrying."
             : error instanceof Error
               ? error.message
-              : "Unknown error occurred";
+              : isRawTransactionError
+                ? `Transaction failed on-chain: ${formatTransactionError(error)}`
+                : "Unknown error occurred";
 
         setTransactionStatus({
           type: "error",
@@ -260,11 +291,16 @@ export default function StakeWidget() {
             : undefined,
         });
       } finally {
-        inFlightRef.current = false;
-        setIsProcessing(false);
+        if (inFlightSessionRef.current === session) {
+          inFlightSessionRef.current = null;
+        }
+        setProcessingSession((current) =>
+          current === session ? null : current
+        );
       }
     },
     [
+      walletSessionKey,
       connected,
       signer,
       clearTransactionStatus,
@@ -293,8 +329,14 @@ export default function StakeWidget() {
     return Number.isFinite(parsed) ? parsed : 0;
   }, [normalizedAmount]);
 
+  const prevWalletAddressRef = useRef(walletAddress);
   useEffect(() => {
-    if (connected) {
+    const switchedAddress =
+      prevWalletAddressRef.current !== "" &&
+      prevWalletAddressRef.current !== walletAddress;
+    prevWalletAddressRef.current = walletAddress;
+
+    if (connected && !switchedAddress) {
       return;
     }
 
@@ -303,7 +345,7 @@ export default function StakeWidget() {
     setMergeDestination(undefined);
     setUnstakeAccount(undefined);
     clearTransactionStatus();
-  }, [connected, clearTransactionStatus]);
+  }, [connected, walletAddress, clearTransactionStatus]);
 
   // Handle max button click
   const handleMaxClick = async () => {
@@ -602,6 +644,7 @@ export default function StakeWidget() {
 
   useEffect(() => {
     if (mergeSource && mergeDestination && mergeSource === mergeDestination) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- tracked in #39
       setMergeDestination(undefined);
     }
   }, [mergeSource, mergeDestination]);
@@ -612,6 +655,7 @@ export default function StakeWidget() {
     }
 
     if (withdrawableAmount > 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- tracked in #39
       setAmount(formatAmountInput(withdrawableAmount, 9));
     }
   }, [unstakeAccount, withdrawableAmount]);

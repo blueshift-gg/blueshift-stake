@@ -7,8 +7,8 @@ export type SolanaClusterChain =
   | 'solana:localnet';
 
 // Default fallbacks prevent module-load crashes when env vars are omitted during builds or unit tests.
-export const DEFAULT_RPC_ENDPOINT = 'https://api.mainnet-beta.solana.com';
-export const DEFAULT_VALIDATOR_VOTE_ACCOUNT = 'shft7Fry1js37Hm9wq4dfwcZSp2DyKszeWMvEpjYCQ1';
+const DEFAULT_RPC_ENDPOINT = 'https://api.mainnet-beta.solana.com';
+const DEFAULT_VALIDATOR_VOTE_ACCOUNT = 'shft7Fry1js37Hm9wq4dfwcZSp2DyKszeWMvEpjYCQ1';
 
 // Constants
 export const SOLANA_RPC_ENDPOINT =
@@ -16,6 +16,29 @@ export const SOLANA_RPC_ENDPOINT =
 export const VALIDATOR_VOTE_ACCOUNT = new PublicKey(
   process.env.NEXT_PUBLIC_VALIDATOR_VOTE_ACCOUNT || DEFAULT_VALIDATOR_VOTE_ACCOUNT
 );
+
+let hasWarnedFallbackConfig = false;
+
+export const warnIfUsingFallbackSolanaConfig = (): void => {
+  if (hasWarnedFallbackConfig || process.env.NODE_ENV === 'test') {
+    return;
+  }
+
+  const missing: string[] = [];
+  if (!process.env.NEXT_PUBLIC_RPC_ENDPOINT) {
+    missing.push('NEXT_PUBLIC_RPC_ENDPOINT');
+  }
+  if (!process.env.NEXT_PUBLIC_VALIDATOR_VOTE_ACCOUNT) {
+    missing.push('NEXT_PUBLIC_VALIDATOR_VOTE_ACCOUNT');
+  }
+
+  if (missing.length > 0) {
+    hasWarnedFallbackConfig = true;
+    console.warn(
+      `${missing.join(', ')} not set; falling back to default mainnet configuration.`
+    );
+  }
+};
 
 // Utility functions
 export const lamportsToSol = (lamports: number | bigint): number => {
@@ -30,7 +53,7 @@ export const lamportsToSol = (lamports: number | bigint): number => {
 };
 
 export const solToLamports = (sol: number): number => {
-  return Math.floor(sol * LAMPORTS_PER_SOL);
+  return Math.round(sol * LAMPORTS_PER_SOL);
 };
 
 // Cross-environment base64 helpers (Node, Cloudflare Workers, and browsers without importing "buffer").
@@ -95,8 +118,15 @@ const inferChainFromHostOrLabel = (value: string): SolanaClusterChain => {
 
 export const resolveSolanaChain = (clusterOrEndpoint?: string): SolanaClusterChain => {
   const explicitChain = process.env.NEXT_PUBLIC_SOLANA_CHAIN?.trim().toLowerCase();
-  if (explicitChain && VALID_SOLANA_CHAINS.has(explicitChain)) {
-    return explicitChain as SolanaClusterChain;
+  if (explicitChain) {
+    if (VALID_SOLANA_CHAINS.has(explicitChain)) {
+      return explicitChain as SolanaClusterChain;
+    }
+    if (process.env.NODE_ENV !== 'test') {
+      console.warn(
+        `Invalid NEXT_PUBLIC_SOLANA_CHAIN "${explicitChain}"; expected one of ${[...VALID_SOLANA_CHAINS].join(', ')}. Falling back to endpoint inference.`
+      );
+    }
   }
 
   const raw = (clusterOrEndpoint ?? '').trim();
@@ -121,7 +151,12 @@ export const isValidSolAmount = (amount: string): boolean => {
   return Number.isFinite(num) && num > 0 && num <= Number.MAX_SAFE_INTEGER;
 };
 
-// Get minimum stake amount (0.001 SOL for rent exemption + stake minimum)
-export const getMinimumStakeAmount = (): number => {
-  return 0.001; // SOL
+// Minimum stake amount (0.001 SOL above rent exemption)
+export const MINIMUM_STAKE_SOL = 0.001;
+
+// @solana/web3.js v3 upcasts numeric error fields (e.g. Custom: 16n) to bigint.
+export const formatTransactionError = (err: unknown): string => {
+  return JSON.stringify(err, (_key, value) =>
+    typeof value === 'bigint' ? value.toString() : value
+  );
 };

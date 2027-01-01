@@ -1,8 +1,8 @@
 import { Connection, PublicKey } from '@solana/web3.js';
 import { connection } from '@/server/connection';
+import { DEFAULT_SLOT_DURATION_MS } from '@/utils/slotEstimator';
 import { lamportsToSol, VALIDATOR_VOTE_ACCOUNT } from '@/utils/solana';
 
-export const DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS = 200;
 export const MIN_VALID_SLOT_DURATION_MS = 50;
 export const MAX_VALID_SLOT_DURATION_MS = 1_000;
 
@@ -61,7 +61,7 @@ export function calculateSlotDurationMs(
   }
 
   if (totalSlots <= 0 || totalPeriodMs <= 0) {
-    return DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS;
+    return DEFAULT_SLOT_DURATION_MS;
   }
 
   const rawMs = Math.round((totalPeriodMs / totalSlots) * 10) / 10;
@@ -141,7 +141,7 @@ export class ValidatorService {
         console.error('Failed to fetch recent performance samples:', error);
         return (
           this.cachedSlotDuration?.value ??
-          DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS
+          DEFAULT_SLOT_DURATION_MS
         );
       } finally {
         this.inFlightSlotDuration = null;
@@ -208,114 +208,101 @@ export class ValidatorService {
 
   // Get our validator's information and stats using vote account directly
   async getOurValidatorInfo(): Promise<ValidatorStats> {
-    try {
-      const voteAccountBase58 = this.voteAccount.toBase58();
-      let epochSampleStartMs = 0;
+    const voteAccountBase58 = this.voteAccount.toBase58();
+    let epochSampleStartMs = 0;
 
-      const epochInfoPromise = this.connection
-        .getEpochInfo('processed')
-        .then((info) => {
-          epochSampleStartMs = performance.now();
-          return info;
-        });
+    const epochInfoPromise = this.connection
+      .getEpochInfo('processed')
+      .then((info) => {
+        epochSampleStartMs = performance.now();
+        return info;
+      });
 
-      const [stakeWizResult, epochInfo, slotDurationMs] = await Promise.all([
-        this.getCachedStakeWizValidator(voteAccountBase58),
-        epochInfoPromise,
-        this.fetchClusterSlotDurationMs(),
-      ]);
+    const [stakeWizResult, epochInfo, slotDurationMs] = await Promise.all([
+      this.getCachedStakeWizValidator(voteAccountBase58),
+      epochInfoPromise,
+      this.fetchClusterSlotDurationMs(),
+    ]);
 
-      let totalStake = 0;
-      let apy = 0;
-      let validatorIdentity: string | null = null;
+    let totalStake = 0;
+    let apy = 0;
+    let validatorIdentity: string | null = null;
 
-      if (stakeWizResult) {
-        const activatedStakeSol = Number(stakeWizResult.activated_stake ?? 0);
-        totalStake = Number.isFinite(activatedStakeSol) ? activatedStakeSol : 0;
+    if (stakeWizResult) {
+      const activatedStakeSol = Number(stakeWizResult.activated_stake ?? 0);
+      totalStake = Number.isFinite(activatedStakeSol) ? activatedStakeSol : 0;
 
-        const totalApyValue = Number(stakeWizResult.total_apy ?? 0);
-        apy =
-          Number.isFinite(totalApyValue) && totalApyValue > 0
-            ? totalApyValue
-            : 0;
-
-        validatorIdentity = stakeWizResult.identity ?? null;
-      }
-
-      if (!validatorIdentity || totalStake <= 0) {
-        const fallback = await this.fetchVoteAccountFallback(voteAccountBase58);
-        if (!validatorIdentity && fallback.identity) {
-          validatorIdentity = fallback.identity;
-        }
-        if (totalStake <= 0 && fallback.totalStake > 0) {
-          totalStake = fallback.totalStake;
-        }
-      }
-
-      const absoluteSlot = Number(epochInfo.absoluteSlot);
-      const slotIndex = Number(epochInfo.slotIndex);
-      const epochStartSlot = absoluteSlot - slotIndex;
-
-      let leaderSlots: number[] | null = null;
-      if (validatorIdentity) {
-        if (
-          this.cachedLeaderSchedule &&
-          this.cachedLeaderSchedule.epoch === epochInfo.epoch &&
-          this.cachedLeaderSchedule.identity === validatorIdentity
-        ) {
-          leaderSlots = this.cachedLeaderSchedule.relativeSlots;
-        } else {
-          leaderSlots = await this.getLeaderSlotsForIdentity(
-            validatorIdentity,
-            epochInfo.absoluteSlot
-          );
-          if (leaderSlots !== null) {
-            this.cachedLeaderSchedule = {
-              epoch: epochInfo.epoch,
-              identity: validatorIdentity,
-              relativeSlots: leaderSlots,
-            };
-          }
-        }
-      }
-
-      const serverElapsedMs =
-        epochSampleStartMs > 0
-          ? Math.max(0, performance.now() - epochSampleStartMs)
+      const totalApyValue = Number(stakeWizResult.total_apy ?? 0);
+      apy =
+        Number.isFinite(totalApyValue) && totalApyValue > 0
+          ? totalApyValue
           : 0;
-      const compensatedCurrentSlot =
-        absoluteSlot + Math.floor(serverElapsedMs / slotDurationMs);
 
-      const upcomingLeaderSlots: number[] = [];
-      if (Array.isArray(leaderSlots)) {
-        for (const relativeSlot of leaderSlots) {
-          const absoluteLeaderSlot = epochStartSlot + relativeSlot;
-          if (absoluteLeaderSlot > compensatedCurrentSlot) {
-            upcomingLeaderSlots.push(absoluteLeaderSlot);
-          }
-        }
-        upcomingLeaderSlots.sort((a, b) => a - b);
-      }
-
-      return {
-        totalStake,
-        apy,
-        currentSlot: compensatedCurrentSlot,
-        slotDurationMs,
-        upcomingLeaderSlots,
-      };
-    } catch (error) {
-      console.error('Error fetching validator info:', error);
-      return {
-        totalStake: 0,
-        apy: 0,
-        currentSlot: 0,
-        slotDurationMs:
-          this.cachedSlotDuration?.value ??
-          DEFAULT_POST_ALPENGLOW_SLOT_DURATION_MS,
-        upcomingLeaderSlots: [],
-      };
+      validatorIdentity = stakeWizResult.identity ?? null;
     }
+
+    if (!validatorIdentity || totalStake <= 0) {
+      const fallback = await this.fetchVoteAccountFallback(voteAccountBase58);
+      if (!validatorIdentity && fallback.identity) {
+        validatorIdentity = fallback.identity;
+      }
+      if (totalStake <= 0 && fallback.totalStake > 0) {
+        totalStake = fallback.totalStake;
+      }
+    }
+
+    const absoluteSlot = Number(epochInfo.absoluteSlot);
+    const slotIndex = Number(epochInfo.slotIndex);
+    const epochStartSlot = absoluteSlot - slotIndex;
+
+    let leaderSlots: number[] | null = null;
+    if (validatorIdentity) {
+      if (
+        this.cachedLeaderSchedule &&
+        this.cachedLeaderSchedule.epoch === epochInfo.epoch &&
+        this.cachedLeaderSchedule.identity === validatorIdentity
+      ) {
+        leaderSlots = this.cachedLeaderSchedule.relativeSlots;
+      } else {
+        leaderSlots = await this.getLeaderSlotsForIdentity(
+          validatorIdentity,
+          epochInfo.absoluteSlot
+        );
+        if (leaderSlots !== null) {
+          this.cachedLeaderSchedule = {
+            epoch: epochInfo.epoch,
+            identity: validatorIdentity,
+            relativeSlots: leaderSlots,
+          };
+        }
+      }
+    }
+
+    const serverElapsedMs =
+      epochSampleStartMs > 0
+        ? Math.max(0, performance.now() - epochSampleStartMs)
+        : 0;
+    const compensatedCurrentSlot =
+      absoluteSlot + Math.floor(serverElapsedMs / slotDurationMs);
+
+    const upcomingLeaderSlots: number[] = [];
+    if (leaderSlots) {
+      for (const relativeSlot of leaderSlots) {
+        const absoluteLeaderSlot = epochStartSlot + relativeSlot;
+        if (absoluteLeaderSlot > compensatedCurrentSlot) {
+          upcomingLeaderSlots.push(absoluteLeaderSlot);
+        }
+      }
+      upcomingLeaderSlots.sort((a, b) => a - b);
+    }
+
+    return {
+      totalStake,
+      apy,
+      currentSlot: compensatedCurrentSlot,
+      slotDurationMs,
+      upcomingLeaderSlots,
+    };
   }
 
   private async getCachedStakeWizValidator(

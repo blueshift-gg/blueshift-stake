@@ -215,6 +215,19 @@ export default function NetworkStats() {
     (isInitialValidatorLoad ||
       (hasReachedScheduledSlot && isValidatorRefreshing));
 
+  const validatorBadge = (
+    <>
+      <Image
+        src="/icons/blueshift.svg"
+        alt="Blueshift Icon"
+        width={24}
+        height={24}
+        className="relative z-20 w-6 h-6"
+      />
+      <div>{shortenString(validatorVoteAccount, 8)}</div>
+    </>
+  );
+
   return (
     <motion.div className="w-full border-y border-border">
       <div className="wrapper !px-0">
@@ -244,25 +257,13 @@ export default function NetworkStats() {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                <Image
-                  src="/icons/blueshift.svg"
-                  alt="Blueshift Icon"
-                  className="relative z-20 w-6 h-6"
-                />
-                <div>{shortenString(validatorVoteAccount, 8)}</div>
+                {validatorBadge}
                 <div className="group-hover/link:text-primary focus:outline-none h-4 w-4 text-tertiary/50 hover:text-primary transition">
                   <Icon name="ExternalLink" />
                 </div>
               </a>
             ) : (
-              <div className="flex items-center gap-x-2.5">
-                <img
-                  src="/icons/blueshift.svg"
-                  alt="Blueshift Icon"
-                  className="relative z-20 w-6 h-6"
-                />
-                <div>{shortenString(validatorVoteAccount, 8)}</div>
-              </div>
+              <div className="flex items-center gap-x-2.5">{validatorBadge}</div>
             )}
           </StatCard>
           <StatCard title="Total Staked">

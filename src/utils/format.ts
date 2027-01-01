@@ -1,5 +1,3 @@
-import { lamportsToSol } from "./solana";
-
 const DEFAULT_LOCALE = "en-US";
 
 // Shared formatter used whenever we only need grouped integer output.
@@ -53,22 +51,6 @@ export const formatSol = (
     maximumFractionDigits: decimals,
     ...options,
   });
-};
-
-// Converts lamports (number or bigint) to SOL and applies the SOL formatter.
-export const formatLamports = (
-  lamports: number | bigint,
-  decimals: number = 4,
-  options: Intl.NumberFormatOptions = {}
-): string => {
-  const solValue =
-    typeof lamports === "bigint"
-      ? lamportsToSol(lamports)
-      : Number.isFinite(lamports)
-        ? lamportsToSol(lamports)
-        : 0;
-
-  return formatSol(solValue, decimals, options);
 };
 
 // Formats an estimated leader-slot wait time in milliseconds for compact UI display.

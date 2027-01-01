@@ -1,9 +1,5 @@
 import {
   StakeAccount,
-  SYSVAR_STAKE_HISTORY_PUBKEY,
-  type AccountInfo,
-  type Connection,
-  type PublicKey,
   type StakeAccountDelegation,
 } from "@solana/web3.js";
 
@@ -26,16 +22,10 @@ export interface StakeHistoryEntry {
   deactivating: bigint;
 }
 
-export interface StakeActivatingAndDeactivating {
+interface StakeActivatingAndDeactivating {
   effective: bigint;
   activating: bigint;
   deactivating: bigint;
-}
-
-export interface PrefetchedStakeActivationData {
-  accountInfo?: AccountInfo<Uint8Array>;
-  currentEpoch?: bigint;
-  stakeHistory?: readonly StakeHistoryEntry[];
 }
 
 const WARMUP_COOLDOWN_RATE = 0.09;
@@ -50,7 +40,7 @@ export function decodeStakeHistory(data: Uint8Array): StakeHistoryEntry[] {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const count = Number(view.getBigUint64(0, true));
   const expectedMinLength = 8 + count * STAKE_HISTORY_ENTRY_SIZE;
-  if (!Number.isSafeInteger(count) || count < 0 || data.byteLength < expectedMinLength) {
+  if (!Number.isSafeInteger(count) || data.byteLength < expectedMinLength) {
     throw new Error("Invalid StakeHistory account data: truncated entries");
   }
 
@@ -66,18 +56,6 @@ export function decodeStakeHistory(data: Uint8Array): StakeHistoryEntry[] {
   }
 
   return entries;
-}
-
-export async function fetchStakeHistory(
-  connection: Connection
-): Promise<StakeHistoryEntry[]> {
-  const stakeHistoryAccount = await connection.getAccountInfo(
-    SYSVAR_STAKE_HISTORY_PUBKEY
-  );
-  if (!stakeHistoryAccount) {
-    throw new Error("StakeHistory sysvar account not found");
-  }
-  return decodeStakeHistory(stakeHistoryAccount.data);
 }
 
 function getStakeHistoryEntry(
@@ -156,7 +134,7 @@ function getStakeAndActivating(
   };
 }
 
-export function getStakeActivatingAndDeactivating(
+function getStakeActivatingAndDeactivating(
   delegation: StakeAccountDelegation,
   targetEpoch: bigint,
   stakeHistory: readonly StakeHistoryEntry[]
@@ -269,33 +247,4 @@ export function computeStakeActivation(params: {
     active: effective,
     inactive,
   };
-}
-
-export async function getStakeActivation(
-  connection: Connection,
-  stakePubkey: PublicKey,
-  prefetched?: PrefetchedStakeActivationData
-): Promise<StakeActivation> {
-  const [accountInfo, currentEpoch, stakeHistory] = await Promise.all([
-    prefetched?.accountInfo
-      ? Promise.resolve(prefetched.accountInfo)
-      : connection.getAccountInfo(stakePubkey),
-    prefetched?.currentEpoch !== undefined
-      ? Promise.resolve(prefetched.currentEpoch)
-      : connection.getEpochInfo().then((info) => info.epoch),
-    prefetched?.stakeHistory
-      ? Promise.resolve(prefetched.stakeHistory)
-      : fetchStakeHistory(connection),
-  ]);
-
-  if (!accountInfo) {
-    throw new Error("Stake account not found");
-  }
-
-  return computeStakeActivation({
-    accountLamports: accountInfo.lamports,
-    accountData: accountInfo.data,
-    currentEpoch,
-    stakeHistory,
-  });
 }

@@ -6,21 +6,18 @@ import {
   WalletProvider,
 } from "@solana/wallet-adapter";
 import "@solana/wallet-adapter/styles.css";
-import { resolveSolanaChain, SOLANA_RPC_ENDPOINT } from "@/utils/solana";
+import {
+  resolveSolanaChain,
+  SOLANA_RPC_ENDPOINT,
+  warnIfUsingFallbackSolanaConfig,
+} from "@/utils/solana";
 
 const CONNECTION_CONFIG = { commitment: "finalized" } as const;
 
 const endpoint = SOLANA_RPC_ENDPOINT;
 const chain = resolveSolanaChain(endpoint);
 
-if (
-  !process.env.NEXT_PUBLIC_RPC_ENDPOINT &&
-  process.env.NODE_ENV === "development"
-) {
-  console.warn(
-    "NEXT_PUBLIC_RPC_ENDPOINT is not set; falling back to default mainnet endpoint."
-  );
-}
+warnIfUsingFallbackSolanaConfig();
 
 export default function SolanaWalletProvider({
   children,

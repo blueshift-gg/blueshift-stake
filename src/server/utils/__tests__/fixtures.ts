@@ -2,6 +2,23 @@ import { PublicKey, StakeProgram, type AccountInfo } from "@solana/web3.js";
 import type { StakeHistoryEntry } from "@/server/utils/stakeActivation";
 
 export const U64_MAX = 18446744073709551615n;
+export const TEST_RENT = 2_282_880n;
+export const ONE_SOL = 1_000_000_000n;
+
+function makeTestPubkey(seedByte: number): PublicKey {
+  const bytes = new Uint8Array(32);
+  bytes.fill(seedByte);
+  return new PublicKey(bytes);
+}
+
+export const TEST_STAKER = makeTestPubkey(1);
+export const TEST_OTHER_STAKER = makeTestPubkey(2);
+export const TEST_VOTER = makeTestPubkey(3);
+export const TEST_OTHER_VOTER = makeTestPubkey(4);
+export const TEST_STAKE_A = makeTestPubkey(5);
+export const TEST_STAKE_B = makeTestPubkey(6);
+export const TEST_STAKE_C = makeTestPubkey(7);
+export const TEST_CUSTODIAN = makeTestPubkey(8);
 
 export function encodeStakeHistory(
   entries: readonly StakeHistoryEntry[]
@@ -33,7 +50,7 @@ function writeMeta(
     custodian?: PublicKey;
   }
 ): void {
-  view.setBigUint64(4, params.rentExemptReserve ?? 2_282_880n, true);
+  view.setBigUint64(4, params.rentExemptReserve ?? TEST_RENT, true);
   bytes.set(params.staker.toBytes(), 12);
   bytes.set(params.withdrawer.toBytes(), 44);
   view.setBigUint64(76, params.lockupUnixTimestamp ?? 0n, true);

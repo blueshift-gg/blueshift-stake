@@ -7,6 +7,9 @@ const handler = (req: Request) =>
     req,
     router: appRouter,
     createContext: () => ({}),
+    onError: ({ path, error }) => {
+      console.error(`tRPC error on ${path ?? "unknown"}:`, error);
+    },
   });
 
 export { handler as GET, handler as POST };

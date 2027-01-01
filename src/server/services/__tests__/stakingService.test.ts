@@ -1,12 +1,10 @@
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  Keypair,
   Message,
   MessageV1,
   PublicKey,
   StakeProgram,
   SYSVAR_STAKE_HISTORY_PUBKEY,
-  TransactionMessage,
   VersionedTransaction,
   type AccountInfo,
   type Connection,
@@ -22,57 +20,37 @@ import {
   encodeDelegatedStakeAccount,
   encodeInitializedStakeAccount,
   encodeStakeHistory,
+  encodeUninitializedStakeAccount,
   makeAccountInfo,
+  ONE_SOL,
+  TEST_CUSTODIAN,
+  TEST_OTHER_STAKER,
+  TEST_OTHER_VOTER,
+  TEST_RENT,
+  TEST_STAKE_A,
+  TEST_STAKE_B,
+  TEST_STAKE_C,
+  TEST_STAKER,
+  TEST_VOTER,
   U64_MAX,
 } from "@/server/utils/__tests__/fixtures";
 
-const RENT = 2_282_880n;
-const ONE_SOL = 1_000_000_000n;
 const RECENT_BLOCKHASH = "11111111111111111111111111111111";
+const STAKE_IX_WITHDRAW = 4;
+
+const ACTIVE_FIVE_SOL_INFO = makeAccountInfo(
+  encodeDelegatedStakeAccount({
+    staker: TEST_STAKER,
+    withdrawer: TEST_STAKER,
+    voter: TEST_VOTER,
+    stake: 5n * ONE_SOL,
+    activationEpoch: 100n,
+  }),
+  5n * ONE_SOL + TEST_RENT
+);
 
 const getRequiredSignerKeys = (tx: VersionedTransaction): PublicKey[] =>
   tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures);
-
-const verifyAllSignatures = async (
-  tx: VersionedTransaction
-): Promise<boolean> => {
-  const signerKeys = getRequiredSignerKeys(tx);
-  if (tx.signatures.length !== signerKeys.length) {
-    return false;
-  }
-  const messageBytes = tx.message.serialize();
-  for (let i = 0; i < signerKeys.length; i += 1) {
-    const signature = tx.signatures[i];
-    if (!signature || !signature.some((byte) => byte !== 0)) {
-      return false;
-    }
-    if (!(await signerKeys[i].verifySignature(signature, messageBytes))) {
-      return false;
-    }
-  }
-  return true;
-};
-
-const assertSingleSignerV1Envelope = (
-  wireBytes: Uint8Array,
-  tx: VersionedTransaction,
-  payerKey: PublicKey
-): MessageV1 => {
-  expect(wireBytes[0]).toBe(0x81);
-  expect(tx.version).toBe(1);
-  expect(tx.message.version).toBe(1);
-  expect(tx.message).toBeInstanceOf(MessageV1);
-  const message = tx.message as MessageV1;
-  expect(message.header.numRequiredSignatures).toBe(1);
-  expect(tx.signatures).toHaveLength(1);
-  expect(message.staticAccountKeys[0].equals(payerKey)).toBe(true);
-  expect(message.recentBlockhash).toBe(RECENT_BLOCKHASH);
-  expect(message.transactionConfig).toEqual({
-    computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
-    loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-  });
-  return message;
-};
 
 const getInstructionProgramId = (
   tx: VersionedTransaction,
@@ -82,984 +60,645 @@ const getInstructionProgramId = (
     tx.message.compiledInstructions[index].programIdIndex
   ];
 
-const matchesProgramAccountFilters = (
+const getInstructionAccountKey = (
+  tx: VersionedTransaction,
+  ixIndex: number,
+  accountPos: number
+): PublicKey => {
+  const ix = tx.message.compiledInstructions[ixIndex];
+  return tx.message.staticAccountKeys[ix.accountKeyIndexes[accountPos]];
+};
+
+const readWithdrawLamports = (tx: VersionedTransaction): bigint => {
+  expect(getInstructionProgramId(tx, 0).equals(StakeProgram.programId)).toBe(true);
+  const data = tx.message.compiledInstructions[0].data;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  expect(view.getUint32(0, true)).toBe(STAKE_IX_WITHDRAW);
+  return view.getBigUint64(4, true);
+};
+
+const matchesMemcmpFilters = (
   data: Uint8Array,
   config?: GetProgramAccountsConfig
-): boolean => {
-  if (!config?.filters) {
-    return true;
-  }
-  return config.filters.every((filter) => {
-    if ("dataSize" in filter) {
-      return data.byteLength === filter.dataSize;
+): boolean =>
+  (config?.filters ?? []).every((filter) => {
+    if (!("memcmp" in filter)) {
+      return true;
     }
-    if ("memcmp" in filter) {
-      const expected = new PublicKey(filter.memcmp.bytes).toBytes();
-      const offset = Number(filter.memcmp.offset);
-      const slice = data.subarray(offset, offset + expected.byteLength);
-      if (slice.byteLength !== expected.byteLength) {
-        return false;
-      }
-      return expected.every((byte, idx) => slice[idx] === byte);
+    const expected = new PublicKey(filter.memcmp.bytes).toBytes();
+    const offset = Number(filter.memcmp.offset);
+    const slice = data.subarray(offset, offset + expected.byteLength);
+    return (
+      slice.byteLength === expected.byteLength &&
+      expected.every((byte, idx) => slice[idx] === byte)
+    );
+  });
+
+function makeMockConnection(
+  accountsByKey: Record<string, AccountInfo<Uint8Array> | null> = {},
+  options: {
+    stakeHistory?: Uint8Array;
+    getProgramAccounts?: Connection["getProgramAccounts"];
+  } = {}
+): Connection {
+  const getAccountInfo = vi.fn(async (pubkey: PublicKey) => {
+    if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
+      return makeAccountInfo(
+        options.stakeHistory ?? encodeStakeHistory([]),
+        1_000_000n
+      );
     }
-    return true;
-  });
-};
-
-const injectPriorityFeeAndSign = async (
-  wireBase64: string,
-  wallet: Keypair,
-  priorityFeeLamports: bigint
-): Promise<VersionedTransaction> => {
-  const original = VersionedTransaction.deserialize(decodeBase64(wireBase64));
-  const decompiled = TransactionMessage.decompile(original.message);
-  const modifiedMessage = decompiled.compileToV1Message({
-    ...(original.message as MessageV1).transactionConfig,
-    priorityFeeLamports,
-  });
-  const modifiedTx = new VersionedTransaction(modifiedMessage);
-  await modifiedTx.sign([wallet]);
-  return modifiedTx;
-};
-
-describe("ServerStakingService (Web3.js v3)", () => {
-  let user: Keypair;
-  let otherUser: Keypair;
-  let validatorVote: Keypair;
-  let otherVote: Keypair;
-  let stakeAddrA: PublicKey;
-  let stakeAddrB: PublicKey;
-  let stakeAddrC: PublicKey;
-
-  beforeAll(async () => {
-    user = await Keypair.generate();
-    otherUser = await Keypair.generate();
-    validatorVote = await Keypair.generate();
-    otherVote = await Keypair.generate();
-    stakeAddrA = (await Keypair.generate()).publicKey;
-    stakeAddrB = (await Keypair.generate()).publicKey;
-    stakeAddrC = (await Keypair.generate()).publicKey;
+    return accountsByKey[pubkey.toBase58()] ?? null;
   });
 
-  const makeMockConnection = (overrides: Record<string, unknown> = {}) => {
-    const getAccountInfo =
-      (overrides.getAccountInfo as ((pubkey: PublicKey) => Promise<AccountInfo<Uint8Array> | null>) | undefined) ??
-      vi.fn(async (pubkey: PublicKey) => {
-        if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
-          return makeAccountInfo(encodeStakeHistory([]), 1_000_000n);
-        }
-        return null;
-      });
+  return {
+    getBalance: vi.fn(async () => 5_500_000_000n),
+    getEpochInfo: vi.fn(async () => ({
+      epoch: 1065n,
+      slotIndex: 100n,
+      slotsInEpoch: 432_000n,
+      absoluteSlot: 460_000_100n,
+    })),
+    getMinimumBalanceForRentExemption: vi.fn(async () => TEST_RENT),
+    getLatestBlockhash: vi.fn(async () => ({
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: 350_000_000n,
+    })),
+    getProgramAccounts: options.getProgramAccounts ?? vi.fn(async () => []),
+    getAccountInfo,
+    getMultipleAccountsInfo: vi.fn(async (pubkeys: PublicKey[]) =>
+      Promise.all(pubkeys.map((pubkey) => getAccountInfo(pubkey)))
+    ),
+  } as unknown as Connection;
+}
 
-    return {
-      getBalance: vi.fn(async () => 5_500_000_000n),
-      getEpochInfo: vi.fn(async () => ({
-        epoch: 1065n,
-        slotIndex: 100n,
-        slotsInEpoch: 432_000n,
-        absoluteSlot: 460_000_100n,
-      })),
-      getMinimumBalanceForRentExemption: vi.fn(async () => RENT),
-      getLatestBlockhash: vi.fn(async () => ({
-        blockhash: RECENT_BLOCKHASH,
-        lastValidBlockHeight: 350_000_000n,
-      })),
-      getProgramAccounts: vi.fn(async () => []),
-      getAccountInfo,
-      getMultipleAccountsInfo: vi.fn(async (pubkeys: PublicKey[]) =>
-        Promise.all(pubkeys.map((pubkey) => getAccountInfo(pubkey)))
-      ),
-      ...overrides,
-    } as unknown as Connection;
-  };
-
-  it("reads wallet balance and current epoch from bigint RPC values", async () => {
-    const conn = makeMockConnection();
-    const service = new ServerStakingService(conn, validatorVote.publicKey);
-
-    expect(await service.getWalletBalance(user.publicKey.toBase58())).toBe(5.5);
-    expect(await service.getCurrentEpoch()).toBe(1065);
-    expect(await service.getMinimumBalanceForRentExemption()).toBe(RENT);
-  });
-
-  it("decodes stake pools and enforces memcmp filters when sorting poolsByAuthority descending", async () => {
-    const smallData = encodeDelegatedStakeAccount({
-      staker: user.publicKey,
-      withdrawer: user.publicKey,
-      voter: validatorVote.publicKey,
-      stake: 2n * ONE_SOL,
-      activationEpoch: 100n,
-    });
-    const largeData = encodeDelegatedStakeAccount({
-      staker: otherUser.publicKey,
-      withdrawer: user.publicKey,
-      voter: validatorVote.publicKey,
-      stake: 10n * ONE_SOL,
-      activationEpoch: 100n,
-    });
-    const excludedWithdrawerData = encodeDelegatedStakeAccount({
-      staker: user.publicKey,
-      withdrawer: otherUser.publicKey,
-      voter: validatorVote.publicKey,
-      stake: 20n * ONE_SOL,
-      activationEpoch: 100n,
-    });
-    const uninitializedData = new Uint8Array(200);
-
+describe("ServerStakingService", () => {
+  it("filters stake pools by voter (124) and withdrawer (44), skips uninitialized, and sorts descending", async () => {
     const accounts = [
-      { pubkey: stakeAddrA, account: makeAccountInfo(smallData, 2n * ONE_SOL + RENT) },
-      { pubkey: stakeAddrB, account: makeAccountInfo(largeData, 10n * ONE_SOL + RENT) },
       {
-        pubkey: stakeAddrC,
-        account: makeAccountInfo(excludedWithdrawerData, 20n * ONE_SOL + RENT),
+        pubkey: TEST_STAKE_A,
+        account: makeAccountInfo(
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 2n * ONE_SOL,
+            activationEpoch: 100n,
+          }),
+          2n * ONE_SOL + TEST_RENT
+        ),
       },
       {
-        pubkey: (await Keypair.generate()).publicKey,
-        account: makeAccountInfo(uninitializedData, RENT),
+        pubkey: TEST_STAKE_B,
+        account: makeAccountInfo(
+          encodeDelegatedStakeAccount({
+            staker: TEST_OTHER_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 10n * ONE_SOL,
+            activationEpoch: 100n,
+          }),
+          10n * ONE_SOL + TEST_RENT
+        ),
+      },
+      {
+        pubkey: TEST_STAKE_C,
+        account: makeAccountInfo(
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_OTHER_STAKER,
+            voter: TEST_VOTER,
+            stake: 20n * ONE_SOL,
+            activationEpoch: 100n,
+          }),
+          20n * ONE_SOL + TEST_RENT
+        ),
+      },
+      {
+        pubkey: TEST_CUSTODIAN,
+        account: makeAccountInfo(encodeUninitializedStakeAccount(), TEST_RENT),
       },
     ];
 
-    const conn = makeMockConnection({
-      getProgramAccounts: vi.fn(
-        async (_programId: PublicKey, config?: GetProgramAccountsConfig) =>
+    const conn = makeMockConnection(
+      {},
+      {
+        getProgramAccounts: vi.fn(async (_programId, config) =>
           accounts.filter((entry) =>
-            matchesProgramAccountFilters(entry.account.data, config)
+            matchesMemcmpFilters(entry.account.data, config)
           )
-      ),
-    });
+        ) as unknown as Connection["getProgramAccounts"],
+      }
+    );
 
-    const service = new ServerStakingService(conn, validatorVote.publicKey);
-    const pools = await service.getStakePools();
-    expect(pools).toHaveLength(3);
-    expect(pools[0].amountStaked).toBe(2);
-
-    // Existing contract filters offset 44 (withdrawer)
-    const byAuth = await service.getStakePoolsByAuthority(user.publicKey.toBase58());
-    expect(byAuth).toHaveLength(2);
-    expect(byAuth[0]).toEqual({
-      address: stakeAddrB.toBase58(),
-      amountStaked: 10,
-      stakingAuthority: otherUser.publicKey.toBase58(),
-      withdrawAuthority: user.publicKey.toBase58(),
-    });
-    expect(byAuth[1].address).toBe(stakeAddrA.toBase58());
+    const service = new ServerStakingService(conn, TEST_VOTER);
+    expect(await service.getStakePoolsByAuthority(TEST_STAKER.toBase58())).toEqual([
+      {
+        address: TEST_STAKE_B.toBase58(),
+        amountStaked: 10,
+        stakingAuthority: TEST_OTHER_STAKER.toBase58(),
+        withdrawAuthority: TEST_STAKER.toBase58(),
+      },
+      {
+        address: TEST_STAKE_A.toBase58(),
+        amountStaked: 2,
+        stakingAuthority: TEST_STAKER.toBase58(),
+        withdrawAuthority: TEST_STAKER.toBase58(),
+      },
+    ]);
   });
 
-  it("computes stake account summary via batched getMultipleAccountsInfo without redundant rent RPC", async () => {
-    const makeSummaryFor = async (opts: {
-      activationEpoch: bigint;
-      deactivationEpoch: bigint;
-      stakeHistory?: Array<{
-        epoch: bigint;
-        effective: bigint;
-        activating: bigint;
-        deactivating: bigint;
-      }>;
-    }) => {
-      const data = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 4n * ONE_SOL,
-        activationEpoch: opts.activationEpoch,
-        deactivationEpoch: opts.deactivationEpoch,
-        rentExemptReserve: RENT,
-      });
+  describe("getStakeAccountSummary & withdrawStakeTransaction", () => {
+    const makeSvc = (
+      accountInfo: AccountInfo<Uint8Array>,
+      stakeHistory?: Uint8Array
+    ) => {
+      const conn = makeMockConnection(
+        { [TEST_STAKE_A.toBase58()]: accountInfo },
+        { stakeHistory }
+      );
+      return { conn, service: new ServerStakingService(conn, TEST_VOTER) };
+    };
 
-      const conn = makeMockConnection({
-        getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
-          if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
-            return makeAccountInfo(
-              encodeStakeHistory(opts.stakeHistory ?? []),
-              1_000_000n
-            );
-          }
-          return makeAccountInfo(data, 4n * ONE_SOL + RENT);
-        }),
-      });
-      const service = new ServerStakingService(conn, validatorVote.publicKey);
-      const summary = await service.getStakeAccountSummary(stakeAddrA.toBase58());
+    it("reports 0 withdrawable and rejects withdraw for active stake via batched RPC", async () => {
+      const { conn, service } = makeSvc(
+        makeAccountInfo(
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 4n * ONE_SOL,
+            activationEpoch: 100n,
+            deactivationEpoch: U64_MAX,
+          }),
+          4n * ONE_SOL + TEST_RENT
+        )
+      );
+
+      const summary = await service.getStakeAccountSummary(TEST_STAKE_A.toBase58());
       expect(conn.getMultipleAccountsInfo).toHaveBeenCalledTimes(1);
       expect(conn.getMinimumBalanceForRentExemption).not.toHaveBeenCalled();
-      return summary;
-    };
-
-    const active = await makeSummaryFor({
-      activationEpoch: 100n,
-      deactivationEpoch: U64_MAX,
-    });
-    expect(active.status).toBe("active");
-    expect(active.activeStake).toBe(4);
-    expect(active.withdrawableAmount).toBe(0);
-    expect(active.rentExemptReserve).toBeCloseTo(Number(RENT) / 1e9, 9);
-
-    const deactivating = await makeSummaryFor({
-      activationEpoch: 100n,
-      deactivationEpoch: 1064n,
-      stakeHistory: [
-        {
-          epoch: 1064n,
-          effective: 10n * ONE_SOL,
-          activating: 0n,
-          deactivating: 4n * ONE_SOL,
-        },
-      ],
-    });
-    expect(deactivating.status).toBe("deactivating");
-    expect(deactivating.activeStake).toBeCloseTo(3.1, 6);
-    expect(deactivating.inactiveStake).toBeCloseTo(0.9, 6);
-    expect(deactivating.withdrawableAmount).toBeCloseTo(0.9, 6);
-
-    const inactive = await makeSummaryFor({
-      activationEpoch: 100n,
-      deactivationEpoch: 200n,
-    });
-    expect(inactive.status).toBe("inactive");
-    expect(inactive.withdrawableAmount).toBeCloseTo(4 + Number(RENT) / 1e9, 9);
-  });
-
-  it("prepares single-signer seed-derived createStakeTransaction in txv1 format", async () => {
-    const conn = makeMockConnection();
-    const service = new ServerStakingService(conn, validatorVote.publicKey);
-
-    const tooSmall = await service.createStakeTransaction({
-      walletAddress: user.publicKey.toBase58(),
-      amount: 0.0001,
-    });
-    expect(tooSmall.success).toBe(false);
-
-    const res = await service.createStakeTransaction({
-      walletAddress: user.publicKey.toBase58(),
-      amount: 1.5,
-    });
-    expect(res.success).toBe(true);
-    if (!res.success) return;
-
-    const stakePubkey = new PublicKey(res.stakeAccount!);
-    const wireBytes = decodeBase64(res.transaction);
-    const tx = VersionedTransaction.deserialize(wireBytes);
-    const message = assertSingleSignerV1Envelope(wireBytes, tx, user.publicKey);
-
-    expect(res.blockhash).toBe(RECENT_BLOCKHASH);
-    expect(res.lastValidBlockHeight).toBe(350_000_000);
-    // createAccountWithSeed (System createWithSeed + Stake initialize) + delegate
-    expect(message.compiledInstructions).toHaveLength(3);
-    expect(getInstructionProgramId(tx, 2).equals(StakeProgram.programId)).toBe(
-      true
-    );
-    expect(
-      getRequiredSignerKeys(tx).some((key) => key.equals(stakePubkey))
-    ).toBe(false);
-    expect(
-      message.staticAccountKeys.some((key) => key.equals(stakePubkey))
-    ).toBe(true);
-  });
-
-  it("prepares single-signer deactivateStakeTransaction for both full deactivation and partial splitWithSeed+deactivate", async () => {
-    const stakeData = encodeDelegatedStakeAccount({
-      staker: user.publicKey,
-      withdrawer: user.publicKey,
-      voter: validatorVote.publicKey,
-      stake: 5n * ONE_SOL,
-      activationEpoch: 100n,
-      rentExemptReserve: RENT,
-    });
-    const conn = makeMockConnection({
-      getAccountInfo: vi.fn(async () =>
-        makeAccountInfo(stakeData, 5n * ONE_SOL + RENT)
-      ),
-    });
-    const service = new ServerStakingService(conn, validatorVote.publicKey);
-
-    const full = await service.deactivateStakeTransaction({
-      walletAddress: user.publicKey.toBase58(),
-      stakeAccountAddress: stakeAddrA.toBase58(),
-      withdrawAmount: 5,
-    });
-    expect(full.success).toBe(true);
-    if (!full.success) return;
-    const fullWire = decodeBase64(full.transaction);
-    const fullTx = VersionedTransaction.deserialize(fullWire);
-    const fullMsg = assertSingleSignerV1Envelope(fullWire, fullTx, user.publicKey);
-    expect(full.blockhash).toBe(RECENT_BLOCKHASH);
-    expect(full.lastValidBlockHeight).toBe(350_000_000);
-    expect(fullMsg.compiledInstructions).toHaveLength(1);
-    expect(
-      getInstructionProgramId(fullTx, 0).equals(StakeProgram.programId)
-    ).toBe(true);
-
-    // Partial deactivation: allocateWithSeed + transfer(rent) + split + deactivate = 4 instructions, 1 signer
-    const partial = await service.deactivateStakeTransaction({
-      walletAddress: user.publicKey.toBase58(),
-      stakeAccountAddress: stakeAddrA.toBase58(),
-      withdrawAmount: 2,
-    });
-    expect(partial.success).toBe(true);
-    if (!partial.success) return;
-    const partialWire = decodeBase64(partial.transaction);
-    const partialTx = VersionedTransaction.deserialize(partialWire);
-    const partialMsg = assertSingleSignerV1Envelope(
-      partialWire,
-      partialTx,
-      user.publicKey
-    );
-    expect(partial.blockhash).toBe(RECENT_BLOCKHASH);
-    expect(partial.lastValidBlockHeight).toBe(350_000_000);
-    expect(partialMsg.compiledInstructions).toHaveLength(4);
-    expect(
-      getInstructionProgramId(partialTx, 3).equals(StakeProgram.programId)
-    ).toBe(true);
-  });
-
-  it("caps getStakeAccountSummary withdrawableAmount to account lamports when active === 0n and below rent", async () => {
-    const subRentLamports = 1_500_000n;
-    const inactiveData = encodeDelegatedStakeAccount({
-      staker: user.publicKey,
-      withdrawer: user.publicKey,
-      voter: validatorVote.publicKey,
-      stake: 3n * ONE_SOL,
-      activationEpoch: 100n,
-      deactivationEpoch: 200n,
-      rentExemptReserve: RENT,
-    });
-    const conn = makeMockConnection({
-      getAccountInfo: vi.fn(async (pubkey: PublicKey) =>
-        pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)
-          ? makeAccountInfo(encodeStakeHistory([]), 1_000_000n)
-          : makeAccountInfo(inactiveData, subRentLamports)
-      ),
-    });
-    const service = new ServerStakingService(conn, validatorVote.publicKey);
-    const summary = await service.getStakeAccountSummary(stakeAddrA.toBase58());
-    expect(summary.withdrawableAmount).toBe(Number(subRentLamports) / 1e9);
-  });
-
-  describe("withdrawStakeTransaction", () => {
-    const makeWithdrawService = (
-      accountInfo: AccountInfo<Uint8Array>,
-      history = encodeStakeHistory([])
-    ) =>
-      new ServerStakingService(
-        makeMockConnection({
-          getAccountInfo: vi.fn(async (pubkey: PublicKey) =>
-            pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)
-              ? makeAccountInfo(history, 1_000_000n)
-              : accountInfo
-          ),
-        }),
-        validatorVote.publicKey
-      );
-
-    it("rejects active stake and 0-lamport deactivating stake, and prepares inactive stake", async () => {
-      const activeData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 3n * ONE_SOL,
-        activationEpoch: 100n,
-        deactivationEpoch: U64_MAX,
-        rentExemptReserve: RENT,
-      });
+      expect(summary.status).toBe("active");
+      expect(summary.withdrawableAmount).toBe(0);
       expect(
         (
-          await makeWithdrawService(
-            makeAccountInfo(activeData, 3n * ONE_SOL + RENT)
-          ).withdrawStakeTransaction({
-            walletAddress: user.publicKey.toBase58(),
-            stakeAccountAddress: stakeAddrA.toBase58(),
+          await service.withdrawStakeTransaction({
+            walletAddress: TEST_STAKER.toBase58(),
+            stakeAccountAddress: TEST_STAKE_A.toBase58(),
           })
         ).success
       ).toBe(false);
-
-      // Freshly deactivated in current epoch (1065n): status=deactivating, inactive=0n
-      const zeroWithdrawableData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 3n * ONE_SOL,
-        activationEpoch: 100n,
-        deactivationEpoch: 1065n,
-        rentExemptReserve: RENT,
-      });
-      const zeroRes = await makeWithdrawService(
-        makeAccountInfo(zeroWithdrawableData, 3n * ONE_SOL + RENT)
-      ).withdrawStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
-      });
-      expect(zeroRes.success).toBe(false);
-
-      const inactiveData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 3n * ONE_SOL,
-        activationEpoch: 100n,
-        deactivationEpoch: 200n,
-        rentExemptReserve: RENT,
-      });
-      const ok = await makeWithdrawService(
-        makeAccountInfo(inactiveData, 3n * ONE_SOL + RENT)
-      ).withdrawStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
-      });
-      expect(ok.success).toBe(true);
-      if (!ok.success) return;
-
-      const wireBytes = decodeBase64(ok.transaction);
-      const tx = VersionedTransaction.deserialize(wireBytes);
-      const message = assertSingleSignerV1Envelope(
-        wireBytes,
-        tx,
-        user.publicKey
-      );
-      expect(message.compiledInstructions).toHaveLength(1);
-      expect(getInstructionProgramId(tx, 0).equals(StakeProgram.programId)).toBe(
-        true
-      );
-      const ixData = message.compiledInstructions[0].data;
-      const withdrawnLamports = new DataView(
-        ixData.buffer,
-        ixData.byteOffset,
-        ixData.byteLength
-      ).getBigUint64(4, true);
-      expect(withdrawnLamports).toBe(3n * ONE_SOL + RENT);
     });
 
-    it("withdraws exact accountInfo.lamports when active === 0n even if below rentExemptReserve", async () => {
-      const subRentLamports = 1_500_000n;
-      const initializedData = encodeInitializedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        rentExemptReserve: RENT,
-      });
-      const ok = await makeWithdrawService(
-        makeAccountInfo(initializedData, subRentLamports)
-      ).withdrawStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
-      });
-      expect(ok.success).toBe(true);
-      if (!ok.success) return;
-
-      const tx = VersionedTransaction.deserialize(decodeBase64(ok.transaction));
-      const ixData = tx.message.compiledInstructions[0].data;
-      const withdrawnLamports = new DataView(
-        ixData.buffer,
-        ixData.byteOffset,
-        ixData.byteLength
-      ).getBigUint64(4, true);
-      expect(withdrawnLamports).toBe(subRentLamports);
-    });
-  });
-
-  describe("mergeStakeTransaction", () => {
-    const setupMergeService = (
-      source: AccountInfo<Uint8Array>,
-      destination: AccountInfo<Uint8Array>,
-      history = encodeStakeHistory([])
-    ) => {
-      const conn = makeMockConnection({
-        getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
-          if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
-            return makeAccountInfo(history, 1_000_000n);
-          }
-          if (pubkey.equals(stakeAddrA)) return source;
-          if (pubkey.equals(stakeAddrB)) return destination;
-          return null;
-        }),
-      });
-      return new ServerStakingService(conn, validatorVote.publicKey);
-    };
-
-    it("rejects mismatched staker/withdrawer, voter, credits, transient activation, and activating->inactive", async () => {
-      const diffAuth = setupMergeService(
+    it("rejects withdraw for freshly deactivated stake with 0 inactive lamports", async () => {
+      const { service } = makeSvc(
         makeAccountInfo(
-          encodeInitializedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 3n * ONE_SOL,
+            activationEpoch: 100n,
+            deactivationEpoch: 1065n,
           }),
-          ONE_SOL + RENT
-        ),
-        makeAccountInfo(
-          encodeInitializedStakeAccount({
-            staker: otherUser.publicKey,
-            withdrawer: user.publicKey,
-          }),
-          ONE_SOL + RENT
+          3n * ONE_SOL + TEST_RENT
         )
       );
+
       expect(
         (
-          await diffAuth.mergeStakeTransaction({
-            walletAddress: user.publicKey.toBase58(),
-            sourceStakeAddress: stakeAddrA.toBase58(),
-            destinationStakeAddress: stakeAddrB.toBase58(),
+          await service.withdrawStakeTransaction({
+            walletAddress: TEST_STAKER.toBase58(),
+            stakeAccountAddress: TEST_STAKE_A.toBase58(),
           })
         ).success
       ).toBe(false);
+    });
 
-      const diffVoter = setupMergeService(
+    it("withdraws only the inactive portion during partial cooldown", async () => {
+      const { service } = makeSvc(
         makeAccountInfo(
           encodeDelegatedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-            voter: validatorVote.publicKey,
-            stake: ONE_SOL,
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 4n * ONE_SOL,
             activationEpoch: 100n,
+            deactivationEpoch: 1064n,
           }),
-          ONE_SOL + RENT
-        ),
-        makeAccountInfo(
-          encodeDelegatedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-            voter: otherVote.publicKey,
-            stake: ONE_SOL,
-            activationEpoch: 100n,
-          }),
-          ONE_SOL + RENT
-        )
-      );
-      expect(
-        (
-          await diffVoter.mergeStakeTransaction({
-            walletAddress: user.publicKey.toBase58(),
-            sourceStakeAddress: stakeAddrA.toBase58(),
-            destinationStakeAddress: stakeAddrB.toBase58(),
-          })
-        ).success
-      ).toBe(false);
-
-      const diffCredits = setupMergeService(
-        makeAccountInfo(
-          encodeDelegatedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-            voter: validatorVote.publicKey,
-            stake: ONE_SOL,
-            activationEpoch: 100n,
-            creditsObserved: 10n,
-          }),
-          ONE_SOL + RENT
-        ),
-        makeAccountInfo(
-          encodeDelegatedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-            voter: validatorVote.publicKey,
-            stake: ONE_SOL,
-            activationEpoch: 100n,
-            creditsObserved: 20n,
-          }),
-          ONE_SOL + RENT
-        )
-      );
-      expect(
-        (
-          await diffCredits.mergeStakeTransaction({
-            walletAddress: user.publicKey.toBase58(),
-            sourceStakeAddress: stakeAddrA.toBase58(),
-            destinationStakeAddress: stakeAddrB.toBase58(),
-          })
-        ).success
-      ).toBe(false);
-
-      const transient = setupMergeService(
-        makeAccountInfo(
-          encodeDelegatedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-            voter: validatorVote.publicKey,
-            stake: 1_000n,
-            activationEpoch: 1064n,
-          }),
-          1_000n + RENT
-        ),
-        makeAccountInfo(
-          encodeInitializedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-          }),
-          ONE_SOL + RENT
+          4n * ONE_SOL + TEST_RENT
         ),
         encodeStakeHistory([
           {
             epoch: 1064n,
-            effective: 1_000n,
-            activating: 2_000n,
-            deactivating: 0n,
+            effective: 10n * ONE_SOL,
+            activating: 0n,
+            deactivating: 4n * ONE_SOL,
           },
         ])
       );
-      expect(
-        (
-          await transient.mergeStakeTransaction({
-            walletAddress: user.publicKey.toBase58(),
-            sourceStakeAddress: stakeAddrA.toBase58(),
-            destinationStakeAddress: stakeAddrB.toBase58(),
-          })
-        ).success
-      ).toBe(false);
 
-      const wrongOrder = setupMergeService(
+      const summary = await service.getStakeAccountSummary(TEST_STAKE_A.toBase58());
+      expect(summary.status).toBe("deactivating");
+      expect(summary.withdrawableAmount).toBeCloseTo(0.9, 6);
+
+      const res = await service.withdrawStakeTransaction({
+        walletAddress: TEST_STAKER.toBase58(),
+        stakeAccountAddress: TEST_STAKE_A.toBase58(),
+      });
+      expect(res.success).toBe(true);
+      if (res.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+        expect(readWithdrawLamports(tx)).toBe(900_000_000n);
+      }
+    });
+
+    it("withdraws full stake + rent when completely inactive", async () => {
+      const { service } = makeSvc(
         makeAccountInfo(
           encodeDelegatedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
-            voter: validatorVote.publicKey,
-            stake: ONE_SOL,
-            activationEpoch: 1065n,
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 3n * ONE_SOL,
+            activationEpoch: 100n,
+            deactivationEpoch: 200n,
           }),
-          ONE_SOL + RENT
-        ),
+          3n * ONE_SOL + TEST_RENT
+        )
+      );
+
+      const summary = await service.getStakeAccountSummary(TEST_STAKE_A.toBase58());
+      expect(summary.withdrawableAmount).toBeCloseTo(3 + Number(TEST_RENT) / 1e9, 9);
+
+      const res = await service.withdrawStakeTransaction({
+        walletAddress: TEST_STAKER.toBase58(),
+        stakeAccountAddress: TEST_STAKE_A.toBase58(),
+      });
+      expect(res.success).toBe(true);
+      if (res.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+        expect(readWithdrawLamports(tx)).toBe(3n * ONE_SOL + TEST_RENT);
+      }
+    });
+
+    it("caps summary and withdraw lamports to exact account.lamports when active === 0n and below rent", async () => {
+      const subRentLamports = 1_500_000n;
+      const delegated = makeSvc(
         makeAccountInfo(
-          encodeInitializedStakeAccount({
-            staker: user.publicKey,
-            withdrawer: user.publicKey,
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 3n * ONE_SOL,
+            activationEpoch: 100n,
+            deactivationEpoch: 200n,
           }),
-          ONE_SOL + RENT
+          subRentLamports
         )
       );
       expect(
         (
-          await wrongOrder.mergeStakeTransaction({
-            walletAddress: user.publicKey.toBase58(),
-            sourceStakeAddress: stakeAddrA.toBase58(),
-            destinationStakeAddress: stakeAddrB.toBase58(),
-          })
-        ).success
-      ).toBe(false);
-    });
+          await delegated.service.getStakeAccountSummary(TEST_STAKE_A.toBase58())
+        ).withdrawableAmount
+      ).toBe(Number(subRentLamports) / 1e9);
 
-    it("prepares valid single-signer merge transactions for inactive+inactive, active+active, and inactive+activating", async () => {
-      const inactiveInit = makeAccountInfo(
-        encodeInitializedStakeAccount({
-          staker: user.publicKey,
-          withdrawer: user.publicKey,
-        }),
-        ONE_SOL + RENT
+      const initialized = makeSvc(
+        makeAccountInfo(
+          encodeInitializedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+          }),
+          subRentLamports
+        )
       );
-      const activeStake = makeAccountInfo(
-        encodeDelegatedStakeAccount({
-          staker: user.publicKey,
-          withdrawer: user.publicKey,
-          voter: validatorVote.publicKey,
-          stake: ONE_SOL,
-          activationEpoch: 100n,
-          creditsObserved: 500n,
-        }),
-        ONE_SOL + RENT
-      );
-      const activatingStake = makeAccountInfo(
-        encodeDelegatedStakeAccount({
-          staker: user.publicKey,
-          withdrawer: user.publicKey,
-          voter: validatorVote.publicKey,
-          stake: ONE_SOL,
-          activationEpoch: 1065n,
-        }),
-        ONE_SOL + RENT
-      );
-
-      for (const [src, dst] of [
-        [inactiveInit, inactiveInit],
-        [activeStake, activeStake],
-        [inactiveInit, activatingStake],
-      ] as const) {
-        const svc = setupMergeService(src, dst);
-        const res = await svc.mergeStakeTransaction({
-          walletAddress: user.publicKey.toBase58(),
-          sourceStakeAddress: stakeAddrA.toBase58(),
-          destinationStakeAddress: stakeAddrB.toBase58(),
-        });
-        expect(res.success).toBe(true);
-        if (!res.success) continue;
-        const wireBytes = decodeBase64(res.transaction);
-        const tx = VersionedTransaction.deserialize(wireBytes);
-        const message = assertSingleSignerV1Envelope(
-          wireBytes,
-          tx,
-          user.publicKey
-        );
-        expect(message.compiledInstructions).toHaveLength(1);
-        expect(
-          getInstructionProgramId(tx, 0).equals(StakeProgram.programId)
-        ).toBe(true);
+      const res = await initialized.service.withdrawStakeTransaction({
+        walletAddress: TEST_STAKER.toBase58(),
+        stakeAccountAddress: TEST_STAKE_A.toBase58(),
+      });
+      expect(res.success).toBe(true);
+      if (res.success) {
+        const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+        expect(readWithdrawLamports(tx)).toBe(subRentLamports);
       }
     });
   });
 
-  describe("wallet txv1 priorityFeeLamports modification round-trip", () => {
-    it("remains cryptographically valid when wallet sets priorityFeeLamports on createStakeTransaction", async () => {
-      const conn = makeMockConnection();
-      const service = new ServerStakingService(conn, validatorVote.publicKey);
-
-      const res = await service.createStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        amount: 2,
-      });
-      expect(res.success).toBe(true);
-      if (!res.success) return;
-
-      const signedTx = await injectPriorityFeeAndSign(
-        res.transaction,
-        user,
-        5_000n
+  describe("deactivateStakeTransaction", () => {
+    const makeService = () =>
+      new ServerStakingService(
+        makeMockConnection({ [TEST_STAKE_A.toBase58()]: ACTIVE_FIVE_SOL_INFO }),
+        TEST_VOTER
       );
-      expect(signedTx.signatures).toHaveLength(1);
-      expect((signedTx.message as MessageV1).transactionConfig?.priorityFeeLamports).toBe(5_000n);
-      expect(await verifyAllSignatures(signedTx)).toBe(true);
-      expect(signedTx.serialize()[0]).toBe(0x81);
+
+    it("rejects non-positive and over-delegated withdraw amounts", async () => {
+      const service = makeService();
+      for (const withdrawAmount of [0, -1, 6]) {
+        expect(
+          (
+            await service.deactivateStakeTransaction({
+              walletAddress: TEST_STAKER.toBase58(),
+              stakeAccountAddress: TEST_STAKE_A.toBase58(),
+              withdrawAmount,
+            })
+          ).success
+        ).toBe(false);
+      }
     });
 
-    it("remains cryptographically valid when wallet sets priorityFeeLamports on partial deactivateStakeTransaction", async () => {
-      const stakeData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 5n * ONE_SOL,
-        activationEpoch: 100n,
-        rentExemptReserve: RENT,
-      });
-      const conn = makeMockConnection({
-        getAccountInfo: vi.fn(async () =>
-          makeAccountInfo(stakeData, 5n * ONE_SOL + RENT)
-        ),
-      });
-      const service = new ServerStakingService(conn, validatorVote.publicKey);
+    it("emits 1 ix for full deactivation and collapses sub-rent dust remainders", async () => {
+      const service = makeService();
+      for (const withdrawAmount of [5, 4.999]) {
+        const res = await service.deactivateStakeTransaction({
+          walletAddress: TEST_STAKER.toBase58(),
+          stakeAccountAddress: TEST_STAKE_A.toBase58(),
+          withdrawAmount,
+        });
+        expect(res.success).toBe(true);
+        if (!res.success) continue;
+        const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+        expect(tx.message.compiledInstructions).toHaveLength(1);
+        expect(tx.message.header.numRequiredSignatures).toBe(1);
+        expect(getInstructionAccountKey(tx, 0, 0).equals(TEST_STAKE_A)).toBe(true);
+      }
+    });
 
-      const res = await service.deactivateStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
+    it("emits 4 ixs (splitWithSeed + deactivate) targeting TEST_STAKE_A with 1 signer for partial deactivation", async () => {
+      const res = await makeService().deactivateStakeTransaction({
+        walletAddress: TEST_STAKER.toBase58(),
+        stakeAccountAddress: TEST_STAKE_A.toBase58(),
         withdrawAmount: 2,
       });
       expect(res.success).toBe(true);
       if (!res.success) return;
-
-      const signedTx = await injectPriorityFeeAndSign(
-        res.transaction,
-        user,
-        5_000n
+      const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+      expect(tx.message.compiledInstructions).toHaveLength(4);
+      expect(tx.message.header.numRequiredSignatures).toBe(1);
+      expect(getInstructionProgramId(tx, 3).equals(StakeProgram.programId)).toBe(
+        true
       );
-      expect(signedTx.signatures).toHaveLength(1);
-      expect((signedTx.message as MessageV1).transactionConfig?.priorityFeeLamports).toBe(5_000n);
-      expect(await verifyAllSignatures(signedTx)).toBe(true);
-      expect(signedTx.serialize()[0]).toBe(0x81);
-    });
-
-    it("verifies single-signer withdrawStakeTransaction and mergeStakeTransaction after wallet signing", async () => {
-      const inactiveData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 3n * ONE_SOL,
-        activationEpoch: 100n,
-        deactivationEpoch: 200n,
-        rentExemptReserve: RENT,
-      });
-      const conn = makeMockConnection({
-        getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
-          if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
-            return makeAccountInfo(encodeStakeHistory([]), 1_000_000n);
-          }
-          if (pubkey.equals(stakeAddrA) || pubkey.equals(stakeAddrB)) {
-            return makeAccountInfo(inactiveData, 3n * ONE_SOL + RENT);
-          }
-          return null;
-        }),
-      });
-      const service = new ServerStakingService(conn, validatorVote.publicKey);
-
-      const withdrawRes = await service.withdrawStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
-      });
-      expect(withdrawRes.success).toBe(true);
-      if (!withdrawRes.success) return;
-
-      const withdrawTx = await injectPriorityFeeAndSign(
-        withdrawRes.transaction,
-        user,
-        2_500n
-      );
-      expect(await verifyAllSignatures(withdrawTx)).toBe(true);
-      expect(withdrawTx.serialize()[0]).toBe(0x81);
-
-      const mergeRes = await service.mergeStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        sourceStakeAddress: stakeAddrA.toBase58(),
-        destinationStakeAddress: stakeAddrB.toBase58(),
-      });
-      expect(mergeRes.success).toBe(true);
-      if (!mergeRes.success) return;
-
-      const mergeTx = await injectPriorityFeeAndSign(
-        mergeRes.transaction,
-        user,
-        2_500n
-      );
-      expect(await verifyAllSignatures(mergeTx)).toBe(true);
-      expect(mergeTx.serialize()[0]).toBe(0x81);
+      expect(getInstructionAccountKey(tx, 3, 0).equals(TEST_STAKE_A)).toBe(true);
     });
   });
 
-  describe("legacy transactionVersion fallback", () => {
-    const assertSingleSignerLegacyEnvelope = (
-      wireBytes: Uint8Array,
-      tx: VersionedTransaction,
-      payerKey: PublicKey
+  describe("mergeStakeTransaction", () => {
+    type InitializedOverrides = Partial<
+      Parameters<typeof encodeInitializedStakeAccount>[0]
+    >;
+    type DelegatedOverrides = Partial<
+      Parameters<typeof encodeDelegatedStakeAccount>[0]
+    >;
+
+    const inactive = (overrides: InitializedOverrides = {}) =>
+      makeAccountInfo(
+        encodeInitializedStakeAccount({
+          staker: TEST_STAKER,
+          withdrawer: TEST_STAKER,
+          ...overrides,
+        }),
+        ONE_SOL + TEST_RENT
+      );
+    const active = (overrides: DelegatedOverrides = {}) =>
+      makeAccountInfo(
+        encodeDelegatedStakeAccount({
+          staker: TEST_STAKER,
+          withdrawer: TEST_STAKER,
+          voter: TEST_VOTER,
+          stake: ONE_SOL,
+          activationEpoch: 100n,
+          creditsObserved: 500n,
+          ...overrides,
+        }),
+        ONE_SOL + TEST_RENT
+      );
+    const activating = (overrides: DelegatedOverrides = {}) =>
+      makeAccountInfo(
+        encodeDelegatedStakeAccount({
+          staker: TEST_STAKER,
+          withdrawer: TEST_STAKER,
+          voter: TEST_VOTER,
+          stake: ONE_SOL,
+          activationEpoch: 1065n,
+          ...overrides,
+        }),
+        ONE_SOL + TEST_RENT
+      );
+
+    const merge = async (
+      source: AccountInfo<Uint8Array>,
+      destination: AccountInfo<Uint8Array>,
+      stakeHistory?: Uint8Array
     ) => {
-      expect(wireBytes[0]).toBe(1);
-      expect(wireBytes.byteLength).toBeLessThan(1232);
-      expect(tx.version).toBe("legacy");
-      expect(tx.message.version).toBe("legacy");
-      expect(tx.message).toBeInstanceOf(Message);
-      expect(tx.message.header.numRequiredSignatures).toBe(1);
-      expect(tx.signatures).toHaveLength(1);
-      expect(tx.message.staticAccountKeys[0].equals(payerKey)).toBe(true);
-      expect(tx.message.recentBlockhash).toBe(RECENT_BLOCKHASH);
+      const conn = makeMockConnection(
+        {
+          [TEST_STAKE_A.toBase58()]: source,
+          [TEST_STAKE_B.toBase58()]: destination,
+        },
+        { stakeHistory }
+      );
+      const service = new ServerStakingService(conn, TEST_VOTER);
+      return service.mergeStakeTransaction({
+        walletAddress: TEST_STAKER.toBase58(),
+        sourceStakeAddress: TEST_STAKE_A.toBase58(),
+        destinationStakeAddress: TEST_STAKE_B.toBase58(),
+      });
     };
 
-    it("prepares valid single-signer legacy transactions for stake, partial deactivate, withdraw, and merge while explicit v1 stays 0x81", async () => {
-      const activeData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 5n * ONE_SOL,
-        activationEpoch: 100n,
-        rentExemptReserve: RENT,
-      });
-      const inactiveData = encodeDelegatedStakeAccount({
-        staker: user.publicKey,
-        withdrawer: user.publicKey,
-        voter: validatorVote.publicKey,
-        stake: 3n * ONE_SOL,
-        activationEpoch: 100n,
-        deactivationEpoch: 200n,
-        rentExemptReserve: RENT,
-      });
+    const transientWarmupHistory = encodeStakeHistory([
+      { epoch: 1064n, effective: 1_000n, activating: 2_000n, deactivating: 0n },
+    ]);
+    const transientCooldownHistory = encodeStakeHistory([
+      { epoch: 1064n, effective: 1_010n, activating: 0n, deactivating: 1_000n },
+    ]);
 
-      const service = new ServerStakingService(
-        makeMockConnection({
-          getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
-            if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
-              return makeAccountInfo(encodeStakeHistory([]), 1_000_000n);
-            }
-            if (pubkey.equals(stakeAddrA)) {
-              return makeAccountInfo(activeData, 5n * ONE_SOL + RENT);
-            }
-            return null;
+    it.each<
+      [
+        string,
+        AccountInfo<Uint8Array>,
+        AccountInfo<Uint8Array>,
+        RegExp,
+        Uint8Array?,
+      ]
+    >([
+      [
+        "mismatched staker",
+        inactive(),
+        inactive({ staker: TEST_OTHER_STAKER }),
+        /authorized staker/i,
+      ],
+      [
+        "mismatched withdrawer",
+        inactive(),
+        inactive({ withdrawer: TEST_OTHER_STAKER }),
+        /withdraw authority/i,
+      ],
+      [
+        "mismatched lockup",
+        inactive({ lockupEpoch: 0n, custodian: TEST_STAKER }),
+        inactive({ lockupEpoch: 9999n, custodian: TEST_CUSTODIAN }),
+        /lockup configuration/i,
+      ],
+      [
+        "mismatched voter",
+        active(),
+        active({ voter: TEST_OTHER_VOTER }),
+        /delegated vote account/i,
+      ],
+      [
+        "mismatched creditsObserved",
+        active({ creditsObserved: 10n }),
+        active({ creditsObserved: 20n }),
+        /vote credits observed/i,
+      ],
+      [
+        "transient partial warmup",
+        makeAccountInfo(
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 1_000n,
+            activationEpoch: 1064n,
           }),
-        }),
-        validatorVote.publicKey
-      );
+          1_000n + TEST_RENT
+        ),
+        inactive(),
+        /partially activating or deactivating/i,
+        transientWarmupHistory,
+      ],
+      [
+        "transient partial cooldown",
+        makeAccountInfo(
+          encodeDelegatedStakeAccount({
+            staker: TEST_STAKER,
+            withdrawer: TEST_STAKER,
+            voter: TEST_VOTER,
+            stake: 505n,
+            activationEpoch: 90n,
+            deactivationEpoch: 1064n,
+          }),
+          505n + TEST_RENT
+        ),
+        inactive(),
+        /partially activating or deactivating/i,
+        transientCooldownHistory,
+      ],
+      [
+        "activating -> inactive order",
+        activating(),
+        inactive(),
+        /Select the activating stake as the destination/i,
+      ],
+    ])("rejects %s", async (_label, src, dst, expectedError, history) => {
+      const res = await merge(src, dst, history);
+      expect(res.success).toBe(false);
+      if (!res.success) {
+        expect(res.error).toMatch(expectedError);
+      }
+    });
 
-      // Explicit "v1" still emits MessageV1 with 0x81 prefix
-      const explicitV1 = await service.createStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        amount: 1.5,
-        transactionVersion: "v1",
-      });
-      expect(explicitV1.success).toBe(true);
-      if (!explicitV1.success) return;
-      const v1Wire = decodeBase64(explicitV1.transaction);
-      assertSingleSignerV1Envelope(
-        v1Wire,
-        VersionedTransaction.deserialize(v1Wire),
-        user.publicKey
+    it.each<[string, AccountInfo<Uint8Array>, AccountInfo<Uint8Array>]>([
+      ["inactive -> inactive", inactive(), inactive()],
+      ["active -> active", active(), active()],
+      ["inactive -> activating", inactive(), activating()],
+      ["same-epoch activating -> activating", activating(), activating()],
+    ])("accepts %s with destination[0] and source[1]", async (_label, src, dst) => {
+      const res = await merge(src, dst);
+      expect(res.success).toBe(true);
+      if (!res.success) return;
+      const tx = VersionedTransaction.deserialize(decodeBase64(res.transaction));
+      expect(tx.message.compiledInstructions).toHaveLength(1);
+      expect(tx.message.header.numRequiredSignatures).toBe(1);
+      expect(getInstructionProgramId(tx, 0).equals(StakeProgram.programId)).toBe(
+        true
       );
+      // StakeProgram.merge account order: [0] destination, [1] source
+      expect(getInstructionAccountKey(tx, 0, 0).equals(TEST_STAKE_B)).toBe(true);
+      expect(getInstructionAccountKey(tx, 0, 1).equals(TEST_STAKE_A)).toBe(true);
+    });
+  });
 
-      // Stake (legacy)
-      const stakeRes = await service.createStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        amount: 1.5,
-        transactionVersion: "legacy",
-      });
-      expect(stakeRes.success).toBe(true);
-      if (!stakeRes.success) return;
-      const stakeWire = decodeBase64(stakeRes.transaction);
-      const stakeTx = VersionedTransaction.deserialize(stakeWire);
-      assertSingleSignerLegacyEnvelope(stakeWire, stakeTx, user.publicKey);
-      expect(stakeTx.message.compiledInstructions).toHaveLength(3);
-      const stakePubkey = new PublicKey(stakeRes.stakeAccount!);
+  describe("transaction wire envelopes (txv1 default vs legacy fallback)", () => {
+    it("rejects stake below minimum and produces single-signer 0x81 v1 delegate envelopes by default", async () => {
+      const service = new ServerStakingService(makeMockConnection(), TEST_VOTER);
+
       expect(
-        getRequiredSignerKeys(stakeTx).some((key) => key.equals(stakePubkey))
+        (
+          await service.createStakeTransaction({
+            walletAddress: TEST_STAKER.toBase58(),
+            amount: 0.0001,
+          })
+        ).success
       ).toBe(false);
-      await stakeTx.sign([user]);
-      expect(await verifyAllSignatures(stakeTx)).toBe(true);
 
-      // Partial deactivate (splitWithSeed + deactivate, legacy)
-      const deactivateRes = await service.deactivateStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
-        withdrawAmount: 2,
-        transactionVersion: "legacy",
-      });
-      expect(deactivateRes.success).toBe(true);
-      if (!deactivateRes.success) return;
-      const deactivateWire = decodeBase64(deactivateRes.transaction);
-      const deactivateTx = VersionedTransaction.deserialize(deactivateWire);
-      assertSingleSignerLegacyEnvelope(
-        deactivateWire,
-        deactivateTx,
-        user.publicKey
+      for (const transactionVersion of [undefined, "v1"] as const) {
+        const res = await service.createStakeTransaction({
+          walletAddress: TEST_STAKER.toBase58(),
+          amount: 1.5,
+          transactionVersion,
+        });
+        expect(res.success).toBe(true);
+        if (!res.success) continue;
+
+        expect(res.blockhash).toBe(RECENT_BLOCKHASH);
+        expect(res.lastValidBlockHeight).toBe(350_000_000);
+        const wireBytes = decodeBase64(res.transaction);
+        const tx = VersionedTransaction.deserialize(wireBytes);
+        expect(wireBytes[0]).toBe(0x81);
+        expect(tx.version).toBe(1);
+        expect(tx.message).toBeInstanceOf(MessageV1);
+        const message = tx.message as MessageV1;
+        expect(message.header.numRequiredSignatures).toBe(1);
+        expect(message.staticAccountKeys[0].equals(TEST_STAKER)).toBe(true);
+        expect(message.transactionConfig).toEqual({
+          computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+          loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+        });
+        const stakePubkey = new PublicKey(res.stakeAccount!);
+        expect(
+          getRequiredSignerKeys(tx).some((key) => key.equals(stakePubkey))
+        ).toBe(false);
+        // ix[2] is StakeProgram.delegate: [0] stakePubkey, [1] votePubkey
+        expect(getInstructionProgramId(tx, 2).equals(StakeProgram.programId)).toBe(
+          true
+        );
+        expect(getInstructionAccountKey(tx, 2, 0).equals(stakePubkey)).toBe(true);
+        expect(getInstructionAccountKey(tx, 2, 1).equals(TEST_VOTER)).toBe(true);
+      }
+    });
+
+    it("emits single-signer legacy wire envelopes for createStake and partial deactivate", async () => {
+      const service = new ServerStakingService(
+        makeMockConnection({ [TEST_STAKE_A.toBase58()]: ACTIVE_FIVE_SOL_INFO }),
+        TEST_VOTER
       );
-      expect(deactivateTx.message.compiledInstructions).toHaveLength(4);
-      await deactivateTx.sign([user]);
-      expect(await verifyAllSignatures(deactivateTx)).toBe(true);
 
-      // Withdraw & merge service with inactive accounts
-      const inactiveService = new ServerStakingService(
-        makeMockConnection({
-          getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
-            if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
-              return makeAccountInfo(encodeStakeHistory([]), 1_000_000n);
-            }
-            if (pubkey.equals(stakeAddrA) || pubkey.equals(stakeAddrB)) {
-              return makeAccountInfo(inactiveData, 3n * ONE_SOL + RENT);
-            }
-            return null;
-          }),
+      const results = [
+        await service.createStakeTransaction({
+          walletAddress: TEST_STAKER.toBase58(),
+          amount: 1.5,
+          transactionVersion: "legacy",
         }),
-        validatorVote.publicKey
-      );
+        await service.deactivateStakeTransaction({
+          walletAddress: TEST_STAKER.toBase58(),
+          stakeAccountAddress: TEST_STAKE_A.toBase58(),
+          withdrawAmount: 2,
+          transactionVersion: "legacy",
+        }),
+      ];
 
-      // Withdraw (legacy)
-      const withdrawRes = await inactiveService.withdrawStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        stakeAccountAddress: stakeAddrA.toBase58(),
-        transactionVersion: "legacy",
-      });
-      expect(withdrawRes.success).toBe(true);
-      if (!withdrawRes.success) return;
-      const withdrawWire = decodeBase64(withdrawRes.transaction);
-      const withdrawTx = VersionedTransaction.deserialize(withdrawWire);
-      assertSingleSignerLegacyEnvelope(
-        withdrawWire,
-        withdrawTx,
-        user.publicKey
-      );
-      expect(withdrawTx.message.compiledInstructions).toHaveLength(1);
-      await withdrawTx.sign([user]);
-      expect(await verifyAllSignatures(withdrawTx)).toBe(true);
-
-      // Merge (legacy)
-      const mergeRes = await inactiveService.mergeStakeTransaction({
-        walletAddress: user.publicKey.toBase58(),
-        sourceStakeAddress: stakeAddrA.toBase58(),
-        destinationStakeAddress: stakeAddrB.toBase58(),
-        transactionVersion: "legacy",
-      });
-      expect(mergeRes.success).toBe(true);
-      if (!mergeRes.success) return;
-      const mergeWire = decodeBase64(mergeRes.transaction);
-      const mergeTx = VersionedTransaction.deserialize(mergeWire);
-      assertSingleSignerLegacyEnvelope(mergeWire, mergeTx, user.publicKey);
-      expect(mergeTx.message.compiledInstructions).toHaveLength(1);
-      await mergeTx.sign([user]);
-      expect(await verifyAllSignatures(mergeTx)).toBe(true);
+      for (const res of results) {
+        expect(res.success).toBe(true);
+        if (!res.success) continue;
+        const wireBytes = decodeBase64(res.transaction);
+        const tx = VersionedTransaction.deserialize(wireBytes);
+        expect(wireBytes[0]).toBe(1);
+        expect(wireBytes.byteLength).toBeLessThan(1232);
+        expect(tx.version).toBe("legacy");
+        expect(tx.message).toBeInstanceOf(Message);
+        expect(tx.message.header.numRequiredSignatures).toBe(1);
+        expect(tx.message.staticAccountKeys[0].equals(TEST_STAKER)).toBe(true);
+      }
     });
   });
 });

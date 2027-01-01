@@ -8,6 +8,7 @@ import {
   SYSVAR_STAKE_HISTORY_PUBKEY,
   TransactionMessage,
   VersionedTransaction,
+  type GetProgramAccountsConfig,
   type StakeAccountMeta,
   type TransactionInstruction,
 } from "@solana/web3.js";
@@ -20,6 +21,7 @@ import {
 import {
   encodeBase64,
   lamportsToSol,
+  MINIMUM_STAKE_SOL,
   solToLamports,
   VALIDATOR_VOTE_ACCOUNT,
 } from "@/utils/solana";
@@ -58,7 +60,6 @@ export interface StakeAccountSummary {
   withdrawableAmount: number;
   activeStake: number;
   inactiveStake: number;
-  activationState: string;
   rentExemptReserve: number;
   stakingAuthority: string;
   withdrawAuthority: string;
@@ -104,78 +105,56 @@ export class ServerStakingService {
     return lamportsToSol(balance);
   }
 
-  async getStakePools(): Promise<StakePoolInfo[]> {
-    const stakeAccounts = await this.connection.getProgramAccounts(
-      StakeProgram.programId,
-      {
-        commitment: "finalized",
-        filters: [
-          {
-            memcmp: {
-              offset: 124,
-              bytes: this.validatorVoteAccount.toBase58(),
-            },
+  private async fetchDelegatedStakeAccounts(
+    extraFilters: NonNullable<GetProgramAccountsConfig["filters"]> = []
+  ) {
+    return this.connection.getProgramAccounts(StakeProgram.programId, {
+      commitment: "finalized",
+      filters: [
+        {
+          memcmp: {
+            offset: 124,
+            bytes: this.validatorVoteAccount.toBase58(),
           },
-        ],
-      }
-    );
-
-    const results: StakePoolInfo[] = [];
-
-    for (const account of stakeAccounts) {
-      try {
-        const decoded = StakeAccount.fromAccountData(account.account.data);
-        if (decoded.state.__kind !== "Stake") {
-          continue;
-        }
-
-        const delegationStake = decoded.state.stake.delegation.stake;
-
-        results.push({
-          address: account.pubkey.toBase58(),
-          amountStaked: lamportsToSol(delegationStake),
-          stakingAuthority: decoded.state.meta.authorized.staker.toBase58(),
-        });
-      } catch (error) {
-        console.error(
-          "Failed to decode stake pool account",
-          error,
-          account.pubkey.toBase58()
-        );
-      }
-    }
-
-    return results;
+        },
+        ...extraFilters,
+      ],
+    });
   }
 
-  async getStakePoolsByAuthority(
-    stakingAuthority: string
-  ): Promise<StakePoolByAuthorityInfo[]> {
-    if (!stakingAuthority) {
-      return [];
+  private async loadAccountsWithEpochAndHistory(pubkeys: PublicKey[]) {
+    const [accounts, epochInfo] = await Promise.all([
+      this.connection.getMultipleAccountsInfo([
+        ...pubkeys,
+        SYSVAR_STAKE_HISTORY_PUBKEY,
+      ]),
+      this.connection.getEpochInfo(),
+    ]);
+    return {
+      accounts: accounts.slice(0, pubkeys.length),
+      stakeHistoryAccount: accounts[pubkeys.length] ?? null,
+      epoch: epochInfo.epoch,
+    };
+  }
+
+  private computeWithdrawableLamports(
+    activation: StakeActivation,
+    accountLamports: bigint
+  ): bigint {
+    if (
+      activation.status !== "inactive" &&
+      activation.status !== "deactivating"
+    ) {
+      return 0n;
     }
+    return activation.active === 0n ? accountLamports : activation.inactive;
+  }
 
-    const stakeAccounts = await this.connection.getProgramAccounts(
-      StakeProgram.programId,
-      {
-        commitment: "finalized",
-        filters: [
-          {
-            memcmp: {
-              offset: 124,
-              bytes: this.validatorVoteAccount.toBase58(),
-            },
-          },
-          {
-            memcmp: {
-              offset: 44,
-              bytes: stakingAuthority,
-            },
-          },
-        ],
-      }
-    );
-
+  private async fetchDecodedStakePools(
+    extraFilters: NonNullable<GetProgramAccountsConfig["filters"]>,
+    errorLabel: string
+  ): Promise<StakePoolByAuthorityInfo[]> {
+    const stakeAccounts = await this.fetchDelegatedStakeAccounts(extraFilters);
     const results: StakePoolByAuthorityInfo[] = [];
 
     for (const account of stakeAccounts) {
@@ -192,27 +171,54 @@ export class ServerStakingService {
           withdrawAuthority: decoded.state.meta.authorized.withdrawer.toBase58(),
         });
       } catch (error) {
-        console.error(
-          "Failed to decode stake pool account for authority",
-          error,
-          account.pubkey.toBase58()
-        );
+        console.error(errorLabel, error, account.pubkey.toBase58());
       }
     }
+
+    return results;
+  }
+
+  async getStakePools(): Promise<StakePoolInfo[]> {
+    const pools = await this.fetchDecodedStakePools(
+      [],
+      "Failed to decode stake pool account"
+    );
+    return pools.map(({ address, amountStaked, stakingAuthority }) => ({
+      address,
+      amountStaked,
+      stakingAuthority,
+    }));
+  }
+
+  async getStakePoolsByAuthority(
+    stakingAuthority: string
+  ): Promise<StakePoolByAuthorityInfo[]> {
+    if (!stakingAuthority) {
+      return [];
+    }
+
+    const results = await this.fetchDecodedStakePools(
+      [
+        {
+          memcmp: {
+            offset: 44,
+            bytes: stakingAuthority,
+          },
+        },
+      ],
+      "Failed to decode stake pool account for authority"
+    );
 
     return results.sort((a, b) => b.amountStaked - a.amountStaked);
   }
 
   async getStakeAccountSummary(address: string): Promise<StakeAccountSummary> {
     const pubkey = new PublicKey(address);
-
-    const [[stakeAccount, stakeHistoryAccount], epochInfo] = await Promise.all([
-      this.connection.getMultipleAccountsInfo([
-        pubkey,
-        SYSVAR_STAKE_HISTORY_PUBKEY,
-      ]),
-      this.connection.getEpochInfo(),
-    ]);
+    const {
+      accounts: [stakeAccount],
+      stakeHistoryAccount,
+      epoch,
+    } = await this.loadAccountsWithEpochAndHistory([pubkey]);
 
     if (!stakeAccount) {
       throw new Error("Stake account not found");
@@ -232,22 +238,17 @@ export class ServerStakingService {
     const activation = computeStakeActivation({
       accountLamports: stakeAccount.lamports,
       accountData: stakeAccount.data,
-      currentEpoch: epochInfo.epoch,
+      currentEpoch: epoch,
       stakeHistory: decodeStakeHistory(stakeHistoryAccount.data),
       decodedAccount: decoded,
     });
 
     const metaData = decoded.state.meta;
     const delegation = decoded.state.stake.delegation;
-
-    const isWithdrawable =
-      activation.status === "inactive" || activation.status === "deactivating";
-
-    const withdrawableLamports = isWithdrawable
-      ? activation.active === 0n
-        ? stakeAccount.lamports
-        : activation.inactive
-      : 0n;
+    const withdrawableLamports = this.computeWithdrawableLamports(
+      activation,
+      stakeAccount.lamports
+    );
 
     return {
       address,
@@ -256,13 +257,12 @@ export class ServerStakingService {
       withdrawableAmount: lamportsToSol(withdrawableLamports),
       activeStake: lamportsToSol(activation.active),
       inactiveStake: lamportsToSol(activation.inactive),
-      activationState: activation.status,
       rentExemptReserve: lamportsToSol(metaData.rentExemptReserve),
       stakingAuthority: metaData.authorized.staker.toBase58(),
       withdrawAuthority: metaData.authorized.withdrawer.toBase58(),
       status: activation.status,
       deactivationEpoch: delegation.deactivationEpoch.toString(),
-    } satisfies StakeAccountSummary;
+    };
   }
 
   async getCurrentEpoch(): Promise<number> {
@@ -307,7 +307,7 @@ export class ServerStakingService {
       const userPublicKey = new PublicKey(walletAddress);
       const amountLamports = BigInt(solToLamports(amount));
       const rentExemption = await this.getMinimumBalanceForRentExemption();
-      const minimumAmount = BigInt(solToLamports(0.001)) + rentExemption;
+      const minimumAmount = BigInt(solToLamports(MINIMUM_STAKE_SOL)) + rentExemption;
 
       if (amountLamports < minimumAmount) {
         return {
@@ -383,7 +383,7 @@ export class ServerStakingService {
         await this.connection.getAccountInfo(stakeAccountPubkey);
 
       if (!stakeAccountInfo) {
-        throw new Error("Stake account not found");
+        return { success: false, error: "Stake account not found" };
       }
 
       const decoded = StakeAccount.fromAccountData(stakeAccountInfo.data);
@@ -484,14 +484,11 @@ export class ServerStakingService {
       const userPublicKey = new PublicKey(walletAddress);
       const stakeAccountPubkey = new PublicKey(stakeAccountAddress);
 
-      const [[stakeAccountInfo, stakeHistoryAccount], epochInfo] =
-        await Promise.all([
-          this.connection.getMultipleAccountsInfo([
-            stakeAccountPubkey,
-            SYSVAR_STAKE_HISTORY_PUBKEY,
-          ]),
-          this.connection.getEpochInfo(),
-        ]);
+      const {
+        accounts: [stakeAccountInfo],
+        stakeHistoryAccount,
+        epoch,
+      } = await this.loadAccountsWithEpochAndHistory([stakeAccountPubkey]);
 
       if (!stakeAccountInfo) {
         return { success: false, error: "Stake account not found" };
@@ -515,7 +512,7 @@ export class ServerStakingService {
       const activation = computeStakeActivation({
         accountLamports: stakeAccountInfo.lamports,
         accountData: stakeAccountInfo.data,
-        currentEpoch: epochInfo.epoch,
+        currentEpoch: epoch,
         stakeHistory: decodeStakeHistory(stakeHistoryAccount.data),
         decodedAccount: decoded,
       });
@@ -531,10 +528,10 @@ export class ServerStakingService {
         };
       }
 
-      const withdrawableLamports =
-        activation.active === 0n
-          ? stakeAccountInfo.lamports
-          : activation.inactive;
+      const withdrawableLamports = this.computeWithdrawableLamports(
+        activation,
+        stakeAccountInfo.lamports
+      );
 
       if (withdrawableLamports <= 0n) {
         return {
@@ -693,15 +690,14 @@ export class ServerStakingService {
     sourceAccount: PublicKey,
     destinationAccount: PublicKey
   ): Promise<{ success: boolean; error?: string }> {
-    const [[sourceInfo, destinationInfo, stakeHistoryAccount], epochInfo] =
-      await Promise.all([
-        this.connection.getMultipleAccountsInfo([
-          sourceAccount,
-          destinationAccount,
-          SYSVAR_STAKE_HISTORY_PUBKEY,
-        ]),
-        this.connection.getEpochInfo(),
-      ]);
+    const {
+      accounts: [sourceInfo, destinationInfo],
+      stakeHistoryAccount,
+      epoch,
+    } = await this.loadAccountsWithEpochAndHistory([
+      sourceAccount,
+      destinationAccount,
+    ]);
 
     if (!sourceInfo) {
       return { success: false, error: "Source stake account not found." };
@@ -811,14 +807,14 @@ export class ServerStakingService {
       sourceActivation = computeStakeActivation({
         accountLamports: sourceInfo.lamports,
         accountData: sourceInfo.data,
-        currentEpoch: epochInfo.epoch,
+        currentEpoch: epoch,
         stakeHistory,
         decodedAccount: sourceDecoded,
       });
       destinationActivation = computeStakeActivation({
         accountLamports: destinationInfo.lamports,
         accountData: destinationInfo.data,
-        currentEpoch: epochInfo.epoch,
+        currentEpoch: epoch,
         stakeHistory,
         decodedAccount: destinationDecoded,
       });
@@ -829,8 +825,6 @@ export class ServerStakingService {
         error: "Unable to fetch stake activation status for merge validation.",
       };
     }
-
-    const currentEpochBigInt = BigInt(epochInfo.epoch);
 
     if (
       this.isTransientActivation(sourceActivation) ||
@@ -853,16 +847,9 @@ export class ServerStakingService {
       sourceActivation.status === "inactive" &&
       destinationActivation.status === "activating"
     ) {
-      if (!destinationDelegation) {
-        return {
-          success: false,
-          error: "Destination activating stake is missing delegation data.",
-        };
-      }
-
       if (
         destinationActivationEpoch === undefined ||
-        destinationActivationEpoch !== currentEpochBigInt ||
+        destinationActivationEpoch !== epoch ||
         destinationActivation.active > 0n
       ) {
         return {
@@ -889,52 +876,24 @@ export class ServerStakingService {
       sourceActivation.status === "active" &&
       destinationActivation.status === "active"
     ) {
-      if (!sourceDelegation || !destinationDelegation) {
-        return {
-          success: false,
-          error: "Active stakes must include delegation data to merge.",
-        };
-      }
-
-      if (!sourceVoter || !destinationVoter || !sourceVoter.equals(destinationVoter)) {
-        return {
-          success: false,
-          error:
-            "Active stakes must share the same delegated vote account to merge.",
-        };
-      }
-
-      if (
-        sourceCredits === undefined ||
-        destinationCredits === undefined ||
-        sourceCredits !== destinationCredits
-      ) {
-        return {
-          success: false,
-          error:
-            "Active stakes must share the same vote credits observed to merge.",
-        };
-      }
-
-      return { success: true };
+      return this.validateMatchingVoterAndCredits({
+        label: "Active",
+        sourceVoter,
+        destinationVoter,
+        sourceCredits,
+        destinationCredits,
+      });
     }
 
     if (
       sourceActivation.status === "activating" &&
       destinationActivation.status === "activating"
     ) {
-      if (!sourceDelegation || !destinationDelegation) {
-        return {
-          success: false,
-          error: "Activating stakes must include delegation data to merge.",
-        };
-      }
-
       if (
         sourceActivationEpoch === undefined ||
         destinationActivationEpoch === undefined ||
         sourceActivationEpoch !== destinationActivationEpoch ||
-        sourceActivationEpoch !== currentEpochBigInt
+        sourceActivationEpoch !== epoch
       ) {
         return {
           success: false,
@@ -943,35 +902,13 @@ export class ServerStakingService {
         };
       }
 
-      if (!sourceVoter || !destinationVoter || !sourceVoter.equals(destinationVoter)) {
-        return {
-          success: false,
-          error:
-            "Activating stakes must share the same delegated vote account to merge.",
-        };
-      }
-
-      if (
-        sourceCredits === undefined ||
-        destinationCredits === undefined ||
-        sourceCredits !== destinationCredits
-      ) {
-        return {
-          success: false,
-          error:
-            "Activating stakes must share identical vote credits observed to merge.",
-        };
-      }
-
-      if (sourceActivation.active > 0n || destinationActivation.active > 0n) {
-        return {
-          success: false,
-          error:
-            "Cannot merge activating stakes once any portion has become active.",
-        };
-      }
-
-      return { success: true };
+      return this.validateMatchingVoterAndCredits({
+        label: "Activating",
+        sourceVoter,
+        destinationVoter,
+        sourceCredits,
+        destinationCredits,
+      });
     }
 
     return {
@@ -980,11 +917,39 @@ export class ServerStakingService {
     };
   }
 
-  private isTransientActivation(activation: StakeActivation | undefined): boolean {
-    if (!activation) {
-      return false;
+  private validateMatchingVoterAndCredits(params: {
+    label: "Active" | "Activating";
+    sourceVoter: PublicKey | undefined;
+    destinationVoter: PublicKey | undefined;
+    sourceCredits: bigint | undefined;
+    destinationCredits: bigint | undefined;
+  }): { success: boolean; error?: string } {
+    if (
+      !params.sourceVoter ||
+      !params.destinationVoter ||
+      !params.sourceVoter.equals(params.destinationVoter)
+    ) {
+      return {
+        success: false,
+        error: `${params.label} stakes must share the same delegated vote account to merge.`,
+      };
     }
 
+    if (
+      params.sourceCredits === undefined ||
+      params.destinationCredits === undefined ||
+      params.sourceCredits !== params.destinationCredits
+    ) {
+      return {
+        success: false,
+        error: `${params.label} stakes must share the same vote credits observed to merge.`,
+      };
+    }
+
+    return { success: true };
+  }
+
+  private isTransientActivation(activation: StakeActivation): boolean {
     if (
       activation.status === "activating" ||
       activation.status === "deactivating"
