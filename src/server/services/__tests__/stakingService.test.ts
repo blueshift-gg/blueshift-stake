@@ -903,4 +903,161 @@ describe("ServerStakingService (Web3.js v3)", () => {
       expect(mergeTx.serialize()[0]).toBe(0x81);
     });
   });
+
+  describe("legacy transactionVersion fallback", () => {
+    const assertSingleSignerLegacyEnvelope = (
+      wireBytes: Uint8Array,
+      tx: VersionedTransaction,
+      payerKey: PublicKey
+    ) => {
+      expect(wireBytes[0]).toBe(1);
+      expect(wireBytes.byteLength).toBeLessThan(1232);
+      expect(tx.version).toBe("legacy");
+      expect(tx.message.version).toBe("legacy");
+      expect(tx.message.header.numRequiredSignatures).toBe(1);
+      expect(tx.signatures).toHaveLength(1);
+      expect(tx.message.staticAccountKeys[0].equals(payerKey)).toBe(true);
+      expect(tx.message.recentBlockhash).toBe(RECENT_BLOCKHASH);
+    };
+
+    it("prepares valid single-signer legacy transactions for stake, partial deactivate, withdraw, and merge while explicit v1 stays 0x81", async () => {
+      const activeData = encodeDelegatedStakeAccount({
+        staker: user.publicKey,
+        withdrawer: user.publicKey,
+        voter: validatorVote.publicKey,
+        stake: 5n * ONE_SOL,
+        activationEpoch: 100n,
+        rentExemptReserve: RENT,
+      });
+      const inactiveData = encodeDelegatedStakeAccount({
+        staker: user.publicKey,
+        withdrawer: user.publicKey,
+        voter: validatorVote.publicKey,
+        stake: 3n * ONE_SOL,
+        activationEpoch: 100n,
+        deactivationEpoch: 200n,
+        rentExemptReserve: RENT,
+      });
+
+      const service = new ServerStakingService(
+        makeMockConnection({
+          getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
+            if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
+              return makeAccountInfo(encodeStakeHistory([]), 1_000_000n);
+            }
+            if (pubkey.equals(stakeAddrA)) {
+              return makeAccountInfo(activeData, 5n * ONE_SOL + RENT);
+            }
+            return null;
+          }),
+        }),
+        validatorVote.publicKey
+      );
+
+      // Explicit "v1" still emits MessageV1 with 0x81 prefix
+      const explicitV1 = await service.createStakeTransaction({
+        walletAddress: user.publicKey.toBase58(),
+        amount: 1.5,
+        transactionVersion: "v1",
+      });
+      expect(explicitV1.success).toBe(true);
+      if (!explicitV1.success) return;
+      const v1Wire = decodeBase64(explicitV1.transaction);
+      assertSingleSignerV1Envelope(
+        v1Wire,
+        VersionedTransaction.deserialize(v1Wire),
+        user.publicKey
+      );
+
+      // Stake (legacy)
+      const stakeRes = await service.createStakeTransaction({
+        walletAddress: user.publicKey.toBase58(),
+        amount: 1.5,
+        transactionVersion: "legacy",
+      });
+      expect(stakeRes.success).toBe(true);
+      if (!stakeRes.success) return;
+      const stakeWire = decodeBase64(stakeRes.transaction);
+      const stakeTx = VersionedTransaction.deserialize(stakeWire);
+      assertSingleSignerLegacyEnvelope(stakeWire, stakeTx, user.publicKey);
+      expect(stakeTx.message.compiledInstructions).toHaveLength(3);
+      const stakePubkey = new PublicKey(stakeRes.stakeAccount!);
+      expect(
+        getRequiredSignerKeys(stakeTx).some((key) => key.equals(stakePubkey))
+      ).toBe(false);
+      await stakeTx.sign([user]);
+      expect(await verifyAllSignatures(stakeTx)).toBe(true);
+
+      // Partial deactivate (splitWithSeed + deactivate, legacy)
+      const deactivateRes = await service.deactivateStakeTransaction({
+        walletAddress: user.publicKey.toBase58(),
+        stakeAccountAddress: stakeAddrA.toBase58(),
+        withdrawAmount: 2,
+        transactionVersion: "legacy",
+      });
+      expect(deactivateRes.success).toBe(true);
+      if (!deactivateRes.success) return;
+      const deactivateWire = decodeBase64(deactivateRes.transaction);
+      const deactivateTx = VersionedTransaction.deserialize(deactivateWire);
+      assertSingleSignerLegacyEnvelope(
+        deactivateWire,
+        deactivateTx,
+        user.publicKey
+      );
+      expect(deactivateTx.message.compiledInstructions).toHaveLength(4);
+      await deactivateTx.sign([user]);
+      expect(await verifyAllSignatures(deactivateTx)).toBe(true);
+
+      // Withdraw & merge service with inactive accounts
+      const inactiveService = new ServerStakingService(
+        makeMockConnection({
+          getAccountInfo: vi.fn(async (pubkey: PublicKey) => {
+            if (pubkey.equals(SYSVAR_STAKE_HISTORY_PUBKEY)) {
+              return makeAccountInfo(encodeStakeHistory([]), 1_000_000n);
+            }
+            if (pubkey.equals(stakeAddrA) || pubkey.equals(stakeAddrB)) {
+              return makeAccountInfo(inactiveData, 3n * ONE_SOL + RENT);
+            }
+            return null;
+          }),
+        }),
+        validatorVote.publicKey
+      );
+
+      // Withdraw (legacy)
+      const withdrawRes = await inactiveService.withdrawStakeTransaction({
+        walletAddress: user.publicKey.toBase58(),
+        stakeAccountAddress: stakeAddrA.toBase58(),
+        transactionVersion: "legacy",
+      });
+      expect(withdrawRes.success).toBe(true);
+      if (!withdrawRes.success) return;
+      const withdrawWire = decodeBase64(withdrawRes.transaction);
+      const withdrawTx = VersionedTransaction.deserialize(withdrawWire);
+      assertSingleSignerLegacyEnvelope(
+        withdrawWire,
+        withdrawTx,
+        user.publicKey
+      );
+      expect(withdrawTx.message.compiledInstructions).toHaveLength(1);
+      await withdrawTx.sign([user]);
+      expect(await verifyAllSignatures(withdrawTx)).toBe(true);
+
+      // Merge (legacy)
+      const mergeRes = await inactiveService.mergeStakeTransaction({
+        walletAddress: user.publicKey.toBase58(),
+        sourceStakeAddress: stakeAddrA.toBase58(),
+        destinationStakeAddress: stakeAddrB.toBase58(),
+        transactionVersion: "legacy",
+      });
+      expect(mergeRes.success).toBe(true);
+      if (!mergeRes.success) return;
+      const mergeWire = decodeBase64(mergeRes.transaction);
+      const mergeTx = VersionedTransaction.deserialize(mergeWire);
+      assertSingleSignerLegacyEnvelope(mergeWire, mergeTx, user.publicKey);
+      expect(mergeTx.message.compiledInstructions).toHaveLength(1);
+      await mergeTx.sign([user]);
+      expect(await verifyAllSignatures(mergeTx)).toBe(true);
+    });
+  });
 });

@@ -58,9 +58,11 @@ export default function StakeWidget() {
     connected,
   } = useWallet();
   const { connection } = useConnection();
-  const supportsV1Transactions =
+  const preferredTransactionVersion: "v1" | "legacy" =
     supportedTransactionVersions === null ||
-    supportedTransactionVersions.has(1);
+    supportedTransactionVersions.has(1)
+      ? "v1"
+      : "legacy";
   const walletAddress = useMemo(() => publicKey?.toBase58() ?? "", [publicKey]);
 
   useEffect(() => {
@@ -191,15 +193,6 @@ export default function StakeWidget() {
         return;
       }
 
-      if (!supportsV1Transactions) {
-        setTransactionStatus({
-          type: "error",
-          message:
-            "Connected wallet does not support Solana v1 transactions. Please update or switch wallets.",
-        });
-        return;
-      }
-
       const sessionId = walletSessionRef.current;
       let submittedSignature: string | undefined;
 
@@ -277,7 +270,6 @@ export default function StakeWidget() {
     [
       connected,
       signer,
-      supportsV1Transactions,
       clearTransactionStatus,
       sendTransaction,
       connection,
@@ -376,6 +368,7 @@ export default function StakeWidget() {
         prepareStakeTransaction.mutateAsync({
           walletAddress,
           amount: stakeAmount,
+          transactionVersion: preferredTransactionVersion,
         }),
       (explorerUrl) => {
         setTransactionStatus({
@@ -435,6 +428,7 @@ export default function StakeWidget() {
           walletAddress,
           stakeAccountAddress: unstakeAccount,
           withdrawAmount: unstakeAmount,
+          transactionVersion: preferredTransactionVersion,
         }),
       (explorerUrl) => {
         setTransactionStatus({
@@ -480,6 +474,7 @@ export default function StakeWidget() {
         prepareWithdrawStakeTransaction.mutateAsync({
           walletAddress,
           stakeAccountAddress: unstakeAccount,
+          transactionVersion: preferredTransactionVersion,
         }),
       (explorerUrl) => {
         setTransactionStatus({
@@ -518,6 +513,7 @@ export default function StakeWidget() {
           walletAddress,
           sourceStakeAddress: mergeSource,
           destinationStakeAddress: mergeDestination,
+          transactionVersion: preferredTransactionVersion,
         }),
       (explorerUrl) => {
         setTransactionStatus({

@@ -66,6 +66,8 @@ export interface StakeAccountSummary {
   deactivationEpoch: string;
 }
 
+export type StakingTransactionVersion = "v1" | "legacy";
+
 export type PreparedTransactionResult =
   | {
       success: true;
@@ -295,9 +297,10 @@ export class ServerStakingService {
   async createStakeTransaction(params: {
     walletAddress: string;
     amount: number;
+    transactionVersion?: StakingTransactionVersion;
   }): Promise<PreparedTransactionResult> {
     try {
-      const { walletAddress, amount } = params;
+      const { walletAddress, amount, transactionVersion } = params;
       const userPublicKey = new PublicKey(walletAddress);
       const amountLamports = BigInt(solToLamports(amount));
       const rentExemption = await this.getMinimumBalanceForRentExemption();
@@ -333,9 +336,10 @@ export class ServerStakingService {
         }).instructions,
       ];
 
-      const prepared = await this.buildV1Transaction({
+      const prepared = await this.buildTransaction({
         payerKey: userPublicKey,
         instructions,
+        transactionVersion,
       });
 
       return {
@@ -359,9 +363,15 @@ export class ServerStakingService {
     walletAddress: string;
     stakeAccountAddress: string;
     withdrawAmount: number;
+    transactionVersion?: StakingTransactionVersion;
   }): Promise<PreparedTransactionResult> {
     try {
-      const { walletAddress, stakeAccountAddress, withdrawAmount } = params;
+      const {
+        walletAddress,
+        stakeAccountAddress,
+        withdrawAmount,
+        transactionVersion,
+      } = params;
       const userPublicKey = new PublicKey(walletAddress);
       const stakeAccountPubkey = new PublicKey(stakeAccountAddress);
       const withdrawLamports = BigInt(solToLamports(withdrawAmount));
@@ -439,9 +449,10 @@ export class ServerStakingService {
         }).instructions
       );
 
-      const prepared = await this.buildV1Transaction({
+      const prepared = await this.buildTransaction({
         payerKey: userPublicKey,
         instructions,
+        transactionVersion,
       });
 
       return {
@@ -463,9 +474,10 @@ export class ServerStakingService {
   async withdrawStakeTransaction(params: {
     walletAddress: string;
     stakeAccountAddress: string;
+    transactionVersion?: StakingTransactionVersion;
   }): Promise<PreparedTransactionResult> {
     try {
-      const { walletAddress, stakeAccountAddress } = params;
+      const { walletAddress, stakeAccountAddress, transactionVersion } = params;
       const userPublicKey = new PublicKey(walletAddress);
       const stakeAccountPubkey = new PublicKey(stakeAccountAddress);
 
@@ -537,9 +549,10 @@ export class ServerStakingService {
         }).instructions,
       ];
 
-      const prepared = await this.buildV1Transaction({
+      const prepared = await this.buildTransaction({
         payerKey: userPublicKey,
         instructions,
+        transactionVersion,
       });
 
       return {
@@ -562,10 +575,15 @@ export class ServerStakingService {
     walletAddress: string;
     sourceStakeAddress: string;
     destinationStakeAddress: string;
+    transactionVersion?: StakingTransactionVersion;
   }): Promise<PreparedTransactionResult> {
     try {
-      const { walletAddress, sourceStakeAddress, destinationStakeAddress } =
-        params;
+      const {
+        walletAddress,
+        sourceStakeAddress,
+        destinationStakeAddress,
+        transactionVersion,
+      } = params;
       const userPublicKey = new PublicKey(walletAddress);
       const sourceAccount = new PublicKey(sourceStakeAddress);
       const destinationAccount = new PublicKey(destinationStakeAddress);
@@ -589,9 +607,10 @@ export class ServerStakingService {
         }).instructions,
       ];
 
-      const prepared = await this.buildV1Transaction({
+      const prepared = await this.buildTransaction({
         payerKey: userPublicKey,
         instructions,
+        transactionVersion,
       });
 
       return {
@@ -610,29 +629,39 @@ export class ServerStakingService {
     }
   }
 
-  private async buildV1Transaction(params: {
+  private async buildTransaction(params: {
     payerKey: PublicKey;
     instructions: TransactionInstruction[];
+    transactionVersion?: StakingTransactionVersion;
   }): Promise<{
     transaction: string;
     blockhash: string;
     lastValidBlockHeight: number;
   }> {
+    const version = params.transactionVersion ?? "v1";
     const { blockhash, lastValidBlockHeight } =
       await this.connection.getLatestBlockhash("finalized");
 
     // In txv1, ComputeBudgetProgram instructions are no-ops and unset limits default to 0.
     // All four flows contain fixed native System/Stake instructions (~233 KiB incl. Core BPF Stake ELF),
     // and flat priority fees are unaffected by CU limit headroom.
-    const message = new TransactionMessage({
-      payerKey: params.payerKey,
-      recentBlockhash: blockhash,
-      instructions: params.instructions,
-      transactionConfig: {
-        computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
-        loadedAccountsDataSizeLimit: DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-      },
-    }).compileToV1Message();
+    const message =
+      version === "legacy"
+        ? new TransactionMessage({
+            payerKey: params.payerKey,
+            recentBlockhash: blockhash,
+            instructions: params.instructions,
+          }).compileToLegacyMessage()
+        : new TransactionMessage({
+            payerKey: params.payerKey,
+            recentBlockhash: blockhash,
+            instructions: params.instructions,
+            transactionConfig: {
+              computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+              loadedAccountsDataSizeLimit:
+                DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+            },
+          }).compileToV1Message();
     const transaction = new VersionedTransaction(message);
 
     return {

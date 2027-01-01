@@ -117,6 +117,18 @@ function buildV1WireBase64(params: {
   return encodeBase64(new VersionedTransaction(message).serialize());
 }
 
+function buildLegacyWireBase64(params: {
+  payerKey: PublicKey;
+  instructions: TransactionInstruction[];
+}): string {
+  const message = new TransactionMessage({
+    payerKey: params.payerKey,
+    recentBlockhash: RECENT_BLOCKHASH,
+    instructions: params.instructions,
+  }).compileToLegacyMessage();
+  return encodeBase64(new VersionedTransaction(message).serialize());
+}
+
 async function verifyAllSignatures(tx: VersionedTransaction): Promise<boolean> {
   const signerKeys = tx.message.staticAccountKeys.slice(
     0,
@@ -262,6 +274,7 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     expect(mockPrepareStakeMutateAsync).toHaveBeenCalledWith({
       walletAddress: user.publicKey.toBase58(),
       amount: 1.5,
+      transactionVersion: "v1",
     });
     expect(sendTransaction).toHaveBeenCalledWith(
       expect.any(VersionedTransaction),
@@ -344,6 +357,7 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       walletAddress: user.publicKey.toBase58(),
       stakeAccountAddress: stakeA.toBase58(),
       withdrawAmount: 1.25,
+      transactionVersion: "v1",
     });
     expect(sentWireBytes).toHaveLength(1);
     expect(sentWireBytes[0][0]).toBe(0x81);
@@ -399,6 +413,7 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     expect(mockPrepareWithdrawMutateAsync).toHaveBeenCalledWith({
       walletAddress: user.publicKey.toBase58(),
       stakeAccountAddress: stakeA.toBase58(),
+      transactionVersion: "v1",
     });
     expect(confirmTransaction).toHaveBeenCalledWith(
       {
@@ -449,6 +464,7 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       walletAddress: user.publicKey.toBase58(),
       sourceStakeAddress: stakeA.toBase58(),
       destinationStakeAddress: stakeB.toBase58(),
+      transactionVersion: "v1",
     });
     expect(confirmTransaction).toHaveBeenCalledWith(
       {
@@ -638,7 +654,38 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
     expect(sendTransaction).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks txv1 preparation upfront when connected wallet does not advertise version 1", async () => {
+  it("falls back to legacy transactions when connected wallet does not advertise version 1", async () => {
+    const newStake = await PublicKey.createWithSeed(
+      user.publicKey,
+      "stake:1234567890abcdef12345678",
+      StakeProgram.programId
+    );
+    const legacyBase64 = buildLegacyWireBase64({
+      payerKey: user.publicKey,
+      instructions: [
+        ...StakeProgram.createAccountWithSeed({
+          fromPubkey: user.publicKey,
+          stakePubkey: newStake,
+          basePubkey: user.publicKey,
+          seed: "stake:1234567890abcdef12345678",
+          authorized: new Authorized(user.publicKey, user.publicKey),
+          lockup: new Lockup(0, 0, user.publicKey),
+          lamports: 1_500_000_000n,
+        }).instructions,
+        ...StakeProgram.delegate({
+          stakePubkey: newStake,
+          authorizedPubkey: user.publicKey,
+          votePubkey: validatorVote.publicKey,
+        }).instructions,
+      ],
+    });
+    mockPrepareStakeMutateAsync.mockResolvedValueOnce({
+      success: true,
+      transaction: legacyBase64,
+      stakeAccount: newStake.toBase58(),
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+    });
     mockUseWallet.mockReturnValue({
       publicKey: user.publicKey,
       signer: {},
@@ -657,12 +704,27 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(
-          "Connected wallet does not support Solana v1 transactions. Please update or switch wallets."
-        )
+        screen.getByText("Stake transaction submitted.")
       ).toBeInTheDocument();
     });
-    expect(mockPrepareStakeMutateAsync).not.toHaveBeenCalled();
-    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(mockPrepareStakeMutateAsync).toHaveBeenCalledWith({
+      walletAddress: user.publicKey.toBase58(),
+      amount: 1.5,
+      transactionVersion: "legacy",
+    });
+    expect(sentWireBytes).toHaveLength(1);
+    expect(sentWireBytes[0][0]).toBe(1);
+    const signedTx = VersionedTransaction.deserialize(sentWireBytes[0]);
+    expect(signedTx.version).toBe("legacy");
+    expect(signedTx.message.header.numRequiredSignatures).toBe(1);
+    expect(await verifyAllSignatures(signedTx)).toBe(true);
+    expect(confirmTransaction).toHaveBeenCalledWith(
+      {
+        signature: "5mockSignature123",
+        blockhash: RECENT_BLOCKHASH,
+        lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+      },
+      "finalized"
+    );
   });
 });
