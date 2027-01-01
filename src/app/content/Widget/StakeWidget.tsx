@@ -58,16 +58,13 @@ export default function StakeWidget() {
     connected,
   } = useWallet();
   const { connection } = useConnection();
-  const preferredTransactionVersion: "v1" | "legacy" =
-    supportedTransactionVersions === null ||
-    supportedTransactionVersions.has(1)
-      ? "v1"
-      : "legacy";
+  const preferredTransactionVersion =
+    supportedTransactionVersions?.has(1) ? "v1" : "legacy";
   const walletAddress = useMemo(() => publicKey?.toBase58() ?? "", [publicKey]);
 
   useEffect(() => {
     walletSessionRef.current += 1;
-  }, [connected, walletAddress]);
+  }, [connected, walletAddress, signer, supportedTransactionVersions]);
 
   const {
     data: balanceData,

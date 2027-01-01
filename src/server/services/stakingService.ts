@@ -66,7 +66,10 @@ export interface StakeAccountSummary {
   deactivationEpoch: string;
 }
 
-export type StakingTransactionVersion = "v1" | "legacy";
+export const STAKING_TRANSACTION_VERSIONS = ["v1", "legacy"] as const;
+
+export type StakingTransactionVersion =
+  (typeof STAKING_TRANSACTION_VERSIONS)[number];
 
 export type PreparedTransactionResult =
   | {
@@ -642,26 +645,23 @@ export class ServerStakingService {
     const { blockhash, lastValidBlockHeight } =
       await this.connection.getLatestBlockhash("finalized");
 
+    const baseMessage = new TransactionMessage({
+      payerKey: params.payerKey,
+      recentBlockhash: blockhash,
+      instructions: params.instructions,
+    });
+
     // In txv1, ComputeBudgetProgram instructions are no-ops and unset limits default to 0.
     // All four flows contain fixed native System/Stake instructions (~233 KiB incl. Core BPF Stake ELF),
     // and flat priority fees are unaffected by CU limit headroom.
     const message =
       version === "legacy"
-        ? new TransactionMessage({
-            payerKey: params.payerKey,
-            recentBlockhash: blockhash,
-            instructions: params.instructions,
-          }).compileToLegacyMessage()
-        : new TransactionMessage({
-            payerKey: params.payerKey,
-            recentBlockhash: blockhash,
-            instructions: params.instructions,
-            transactionConfig: {
-              computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
-              loadedAccountsDataSizeLimit:
-                DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-            },
-          }).compileToV1Message();
+        ? baseMessage.compileToLegacyMessage()
+        : baseMessage.compileToV1Message({
+            computeUnitLimit: DEFAULT_V1_COMPUTE_UNIT_LIMIT,
+            loadedAccountsDataSizeLimit:
+              DEFAULT_V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+          });
     const transaction = new VersionedTransaction(message);
 
     return {

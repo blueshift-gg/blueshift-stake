@@ -727,4 +727,115 @@ describe("StakeWidget (Web3.js v3 & Wallet Adapter v3)", () => {
       "finalized"
     );
   });
+
+  it("fails safe to legacy when supportedTransactionVersions is null while connected", async () => {
+    const newStake = await PublicKey.createWithSeed(
+      user.publicKey,
+      "stake:aabbccddeeff001122334455",
+      StakeProgram.programId
+    );
+    const legacyBase64 = buildLegacyWireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.delegate({
+        stakePubkey: newStake,
+        authorizedPubkey: user.publicKey,
+        votePubkey: validatorVote.publicKey,
+      }).instructions,
+    });
+    mockPrepareStakeMutateAsync.mockResolvedValueOnce({
+      success: true,
+      transaction: legacyBase64,
+      stakeAccount: newStake.toBase58(),
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+    });
+    mockUseWallet.mockReturnValue({
+      publicKey: user.publicKey,
+      signer: {},
+      sendTransaction,
+      supportedTransactionVersions: null,
+      connected: true,
+      connecting: false,
+      disconnect: vi.fn(),
+    });
+
+    renderStakeWidget();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), {
+      target: { value: "1.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Stake SOL/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Stake transaction submitted.")
+      ).toBeInTheDocument();
+    });
+    expect(mockPrepareStakeMutateAsync).toHaveBeenCalledWith({
+      walletAddress: user.publicKey.toBase58(),
+      amount: 1.5,
+      transactionVersion: "legacy",
+    });
+    expect(sentWireBytes).toHaveLength(1);
+    expect(sentWireBytes[0][0]).toBe(1);
+  });
+
+  it("invalidates an in-flight v1 preparation when switching to a legacy wallet with the same address", async () => {
+    const newStake = await PublicKey.createWithSeed(
+      user.publicKey,
+      "stake:554433221100ffeeddccbbaa",
+      StakeProgram.programId
+    );
+    const v1Base64 = buildV1WireBase64({
+      payerKey: user.publicKey,
+      instructions: StakeProgram.delegate({
+        stakePubkey: newStake,
+        authorizedPubkey: user.publicKey,
+        votePubkey: validatorVote.publicKey,
+      }).instructions,
+    });
+    let resolvePrepare!: (value: unknown) => void;
+    mockPrepareStakeMutateAsync.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePrepare = resolve;
+        })
+    );
+
+    const { rerender } = renderStakeWidget();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), {
+      target: { value: "1.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Stake SOL/i }));
+    expect(mockPrepareStakeMutateAsync).toHaveBeenCalledTimes(1);
+
+    // Same publicKey & connected: true, but new signer object and legacy-only capabilities
+    mockUseWallet.mockReturnValue({
+      publicKey: user.publicKey,
+      signer: {},
+      sendTransaction,
+      supportedTransactionVersions: new Set<string | number>(["legacy", 0]),
+      connected: true,
+      connecting: false,
+      disconnect: vi.fn(),
+    });
+    rerender(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <StakeWidget />
+      </NextIntlClientProvider>
+    );
+
+    resolvePrepare({
+      success: true,
+      transaction: v1Base64,
+      stakeAccount: newStake.toBase58(),
+      blockhash: RECENT_BLOCKHASH,
+      lastValidBlockHeight: SERVER_LAST_VALID_BLOCK_HEIGHT,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Stake SOL/i })).toBeEnabled();
+    });
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(confirmTransaction).not.toHaveBeenCalled();
+  });
 });

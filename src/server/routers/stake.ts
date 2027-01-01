@@ -1,8 +1,11 @@
 import { z } from "zod";
 import { createTRPCRouter, publicProcedure } from "../trpc";
-import { serverStakingService } from "@/server/services/stakingService";
+import {
+  STAKING_TRANSACTION_VERSIONS,
+  serverStakingService,
+} from "@/server/services/stakingService";
 
-const transactionVersionSchema = z.enum(["v1", "legacy"]).optional();
+const transactionVersionSchema = z.enum(STAKING_TRANSACTION_VERSIONS).optional();
 
 export const stakeRouter = createTRPCRouter({
   balance: publicProcedure

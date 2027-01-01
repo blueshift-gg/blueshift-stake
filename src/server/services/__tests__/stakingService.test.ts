@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   Keypair,
+  Message,
   MessageV1,
   PublicKey,
   StakeProgram,
@@ -914,6 +915,7 @@ describe("ServerStakingService (Web3.js v3)", () => {
       expect(wireBytes.byteLength).toBeLessThan(1232);
       expect(tx.version).toBe("legacy");
       expect(tx.message.version).toBe("legacy");
+      expect(tx.message).toBeInstanceOf(Message);
       expect(tx.message.header.numRequiredSignatures).toBe(1);
       expect(tx.signatures).toHaveLength(1);
       expect(tx.message.staticAccountKeys[0].equals(payerKey)).toBe(true);
