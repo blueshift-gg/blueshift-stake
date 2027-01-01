@@ -2,20 +2,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   decodeBase64,
   encodeBase64,
+  getSolanaExplorerClusterParam,
+  getSolanaWalletChain,
   lamportsToSol,
-  resolveSolanaChain,
+  resolveSolanaCluster,
   solToLamports,
+  type SolanaCluster,
+  type SolanaWalletChain,
 } from "@/utils/solana";
 
 describe("solana utilities", () => {
-  const originalSolanaChain = process.env.NEXT_PUBLIC_SOLANA_CHAIN;
-
   afterEach(() => {
-    if (originalSolanaChain === undefined) {
-      delete process.env.NEXT_PUBLIC_SOLANA_CHAIN;
-    } else {
-      process.env.NEXT_PUBLIC_SOLANA_CHAIN = originalSolanaChain;
-    }
+    vi.unstubAllEnvs();
   });
 
   it("converts bigint lamports above Number.MAX_SAFE_INTEGER without overflow", () => {
@@ -47,46 +45,38 @@ describe("solana utilities", () => {
     }
   });
 
-  describe("resolveSolanaChain", () => {
-    it.each<[string | undefined, string]>([
-      ["devnet", "solana:devnet"],
-      ["https://api.devnet.solana.com", "solana:devnet"],
-      ["https://devnet.helius-rpc.com/?api-key=abc", "solana:devnet"],
-      ["https://api.testnet.solana.com", "solana:testnet"],
-      ["http://127.0.0.1:8899", "solana:localnet"],
-      ["http://localhost:8899", "solana:localnet"],
-      ["http://[::1]:8899", "solana:localnet"],
-      ["https://api.mainnet-beta.solana.com", "solana:mainnet"],
-      ["https://api.mainnet-beta.solana.com/?tag=devnet", "solana:mainnet"],
-      ["https://mainnet.helius-rpc.com/?api-key=devnet123", "solana:mainnet"],
-      ["https://api.mainnet-beta.solana.com/localnet", "solana:mainnet"],
-      [undefined, "solana:mainnet"],
-    ])("resolves %s to %s using hostname matching", (input, expected) => {
-      delete process.env.NEXT_PUBLIC_SOLANA_CHAIN;
-      expect(resolveSolanaChain(input)).toBe(expected);
+  describe("cluster configuration", () => {
+    it("defaults to mainnet-beta when NEXT_PUBLIC_SOLANA_CLUSTER is unset or blank", () => {
+      vi.stubEnv("NEXT_PUBLIC_SOLANA_CLUSTER", "");
+      expect(resolveSolanaCluster()).toBe("mainnet-beta");
+      expect(resolveSolanaCluster("   ")).toBe("mainnet-beta");
+      expect(getSolanaWalletChain()).toBe("solana:mainnet");
+      expect(getSolanaExplorerClusterParam()).toBeUndefined();
     });
 
-    it("prefers explicit NEXT_PUBLIC_SOLANA_CHAIN when valid", () => {
-      process.env.NEXT_PUBLIC_SOLANA_CHAIN = "solana:testnet";
-      expect(resolveSolanaChain("https://api.mainnet-beta.solana.com")).toBe(
-        "solana:testnet"
-      );
-    });
-
-    it("warns and falls back to endpoint inference when NEXT_PUBLIC_SOLANA_CHAIN is invalid", () => {
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-      vi.stubEnv("NODE_ENV", "production");
-      process.env.NEXT_PUBLIC_SOLANA_CHAIN = "devnet";
-      try {
-        expect(resolveSolanaChain("https://api.testnet.solana.com")).toBe(
-          "solana:testnet"
-        );
-        expect(warnSpy).toHaveBeenCalledWith(
-          expect.stringContaining('Invalid NEXT_PUBLIC_SOLANA_CHAIN "devnet"')
-        );
-      } finally {
-        vi.unstubAllEnvs();
+    it.each<[string, SolanaCluster, SolanaWalletChain, string | undefined]>([
+      ["mainnet-beta", "mainnet-beta", "solana:mainnet", undefined],
+      ["  Devnet  ", "devnet", "solana:devnet", "devnet"],
+      ["TESTNET", "testnet", "solana:testnet", "testnet"],
+      ["localnet", "localnet", "solana:localnet", "custom"],
+    ])(
+      "maps %j to cluster=%s, walletChain=%s, explorerParam=%s",
+      (raw, cluster, walletChain, explorerParam) => {
+        vi.stubEnv("NEXT_PUBLIC_SOLANA_CLUSTER", raw);
+        expect(resolveSolanaCluster()).toBe(cluster);
+        expect(getSolanaWalletChain()).toBe(walletChain);
+        expect(getSolanaExplorerClusterParam()).toBe(explorerParam);
       }
-    });
+    );
+
+    it.each(["mainnet", "solana:devnet", "custom", "toString", "__proto__"])(
+      "throws on invalid NEXT_PUBLIC_SOLANA_CLUSTER %j",
+      (invalid) => {
+        vi.stubEnv("NEXT_PUBLIC_SOLANA_CLUSTER", invalid);
+        expect(() => resolveSolanaCluster()).toThrow(
+          /Invalid NEXT_PUBLIC_SOLANA_CLUSTER/
+        );
+      }
+    );
   });
 });

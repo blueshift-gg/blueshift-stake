@@ -15,6 +15,7 @@ import { useConnection, useWallet } from "@solana/wallet-adapter";
 import {
   decodeBase64,
   formatTransactionError,
+  getSolanaExplorerClusterParam,
   isValidSolAmount,
   MINIMUM_STAKE_SOL,
 } from "@/utils/solana";
@@ -38,7 +39,7 @@ const EXPLORER_BASE_URL = (
   process.env.NEXT_PUBLIC_SOLANA_EXPLORER_BASE_URL ??
   "https://explorer.solana.com/tx"
 ).replace(/\/$/, "");
-const EXPLORER_CLUSTER = process.env.NEXT_PUBLIC_SOLANA_EXPLORER_CLUSTER;
+const EXPLORER_CLUSTER = getSolanaExplorerClusterParam();
 
 export default function StakeWidget() {
   const [selectedTab, setSelectedTab] = useState<StakeTab>("stake");

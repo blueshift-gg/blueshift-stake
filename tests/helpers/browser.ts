@@ -47,8 +47,7 @@ export async function startNextApp(params: {
         ...process.env,
         NEXT_PUBLIC_RPC_ENDPOINT: params.rpcUrl,
         NEXT_PUBLIC_VALIDATOR_VOTE_ACCOUNT: params.votePubkey,
-        NEXT_PUBLIC_SOLANA_CHAIN: "solana:localnet",
-        NEXT_PUBLIC_SOLANA_EXPLORER_CLUSTER: "custom",
+        NEXT_PUBLIC_SOLANA_CLUSTER: "localnet",
       },
     }
   );

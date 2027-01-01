@@ -1,6 +1,8 @@
 import { PublicKey, LAMPORTS_PER_SOL } from '@solana/web3.js';
 
-export type SolanaClusterChain =
+export type SolanaCluster = 'mainnet-beta' | 'devnet' | 'testnet' | 'localnet';
+
+export type SolanaWalletChain =
   | 'solana:mainnet'
   | 'solana:devnet'
   | 'solana:testnet'
@@ -84,66 +86,42 @@ export const decodeBase64 = (base64: string): Uint8Array => {
   return bytes;
 };
 
-const VALID_SOLANA_CHAINS: ReadonlySet<string> = new Set([
-  'solana:mainnet',
-  'solana:devnet',
-  'solana:testnet',
-  'solana:localnet',
-]);
+const CLUSTER_TO_WALLET_CHAIN: Record<SolanaCluster, SolanaWalletChain> = {
+  'mainnet-beta': 'solana:mainnet',
+  devnet: 'solana:devnet',
+  testnet: 'solana:testnet',
+  localnet: 'solana:localnet',
+};
 
-const inferChainFromHostOrLabel = (value: string): SolanaClusterChain => {
-  const normalized = value.trim().toLowerCase();
+const CLUSTER_TO_EXPLORER_PARAM: Record<SolanaCluster, string | undefined> = {
+  'mainnet-beta': undefined,
+  devnet: 'devnet',
+  testnet: 'testnet',
+  localnet: 'custom',
+};
+
+export const resolveSolanaCluster = (
+  raw = process.env.NEXT_PUBLIC_SOLANA_CLUSTER
+): SolanaCluster => {
+  const normalized = raw?.trim().toLowerCase();
   if (!normalized) {
-    return 'solana:mainnet';
+    return 'mainnet-beta';
   }
-  if (
-    normalized === 'localhost' ||
-    normalized === '127.0.0.1' ||
-    normalized === '::1' ||
-    normalized === '[::1]' ||
-    normalized.endsWith('.localhost') ||
-    /(^|[.-])localnet([.-]|$)/.test(normalized)
-  ) {
-    return 'solana:localnet';
+  if (Object.hasOwn(CLUSTER_TO_WALLET_CHAIN, normalized)) {
+    return normalized as SolanaCluster;
   }
-  if (/(^|[.-])devnet([.-]|$)/.test(normalized)) {
-    return 'solana:devnet';
-  }
-  if (/(^|[.-])testnet([.-]|$)/.test(normalized)) {
-    return 'solana:testnet';
-  }
-
-  return 'solana:mainnet';
+  throw new Error(
+    `Invalid NEXT_PUBLIC_SOLANA_CLUSTER "${normalized}"; expected one of ${Object.keys(CLUSTER_TO_WALLET_CHAIN).join(', ')}.`
+  );
 };
 
-export const resolveSolanaChain = (clusterOrEndpoint?: string): SolanaClusterChain => {
-  const explicitChain = process.env.NEXT_PUBLIC_SOLANA_CHAIN?.trim().toLowerCase();
-  if (explicitChain) {
-    if (VALID_SOLANA_CHAINS.has(explicitChain)) {
-      return explicitChain as SolanaClusterChain;
-    }
-    if (process.env.NODE_ENV !== 'test') {
-      console.warn(
-        `Invalid NEXT_PUBLIC_SOLANA_CHAIN "${explicitChain}"; expected one of ${[...VALID_SOLANA_CHAINS].join(', ')}. Falling back to endpoint inference.`
-      );
-    }
-  }
+export const getSolanaWalletChain = (
+  cluster: SolanaCluster = resolveSolanaCluster()
+): SolanaWalletChain => CLUSTER_TO_WALLET_CHAIN[cluster];
 
-  const raw = (clusterOrEndpoint ?? '').trim();
-  if (!raw) {
-    return 'solana:mainnet';
-  }
-
-  if (raw.includes('://')) {
-    try {
-      return inferChainFromHostOrLabel(new URL(raw).hostname);
-    } catch {
-      return 'solana:mainnet';
-    }
-  }
-
-  return inferChainFromHostOrLabel(raw);
-};
+export const getSolanaExplorerClusterParam = (
+  cluster: SolanaCluster = resolveSolanaCluster()
+): string | undefined => CLUSTER_TO_EXPLORER_PARAM[cluster];
 
 // Validate SOL amount input
 export const isValidSolAmount = (amount: string): boolean => {
