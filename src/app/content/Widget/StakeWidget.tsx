@@ -2,13 +2,29 @@
 import CrosshairCorners from "@/components/Crosshair/CrosshairCorners";
 import classNames from "classnames";
 import { anticipate, motion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslations } from "next-intl";
-import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import { isValidSolAmount, getMinimumStakeAmount } from "@/utils/solana";
+import { useConnection, useWallet } from "@solana/wallet-adapter";
+import {
+  decodeBase64,
+  formatTransactionError,
+  getSolanaExplorerClusterParam,
+  isValidSolAmount,
+  MINIMUM_STAKE_SOL,
+} from "@/utils/solana";
 import { trpc } from "@/utils/trpc";
-import { Transaction } from "@solana/web3.js";
-import { Buffer } from "buffer";
+import {
+  TransactionExpiredBlockheightExceededError,
+  VersionedTransaction,
+  type Blockhash,
+} from "@solana/web3.js";
 import {
   formatAmountInput,
   formatNumber,
@@ -23,7 +39,7 @@ const EXPLORER_BASE_URL = (
   process.env.NEXT_PUBLIC_SOLANA_EXPLORER_BASE_URL ??
   "https://explorer.solana.com/tx"
 ).replace(/\/$/, "");
-const EXPLORER_CLUSTER = process.env.NEXT_PUBLIC_SOLANA_EXPLORER_CLUSTER;
+const EXPLORER_CLUSTER = getSolanaExplorerClusterParam();
 
 export default function StakeWidget() {
   const [selectedTab, setSelectedTab] = useState<StakeTab>("stake");
@@ -35,15 +51,38 @@ export default function StakeWidget() {
     }
   );
   const [amount, setAmount] = useState<string>("");
-  const [isProcessing, setIsProcessing] = useState(false);
   const clearTransactionStatus = useCallback(() => {
     setTransactionStatus({ type: null, message: "", link: undefined });
   }, [setTransactionStatus]);
 
   const t = useTranslations();
-  const { publicKey, signTransaction, connected } = useWallet();
+  const {
+    publicKey,
+    signer,
+    sendTransaction,
+    supportedTransactionVersions,
+    connected,
+  } = useWallet();
   const { connection } = useConnection();
+  const preferredTransactionVersion =
+    supportedTransactionVersions?.has(1) ? "v1" : "legacy";
   const walletAddress = useMemo(() => publicKey?.toBase58() ?? "", [publicKey]);
+
+  const walletSessionKey = useMemo(
+    () => ({ connected, walletAddress, signer, supportedTransactionVersions }),
+    [connected, walletAddress, signer, supportedTransactionVersions]
+  );
+  const activeSessionRef = useRef(walletSessionKey);
+  const inFlightSessionRef = useRef<typeof walletSessionKey | null>(null);
+  const [processingSession, setProcessingSession] = useState<
+    typeof walletSessionKey | null
+  >(null);
+
+  useLayoutEffect(() => {
+    activeSessionRef.current = walletSessionKey;
+  }, [walletSessionKey]);
+
+  const isProcessing = processingSession === walletSessionKey;
 
   const {
     data: balanceData,
@@ -76,7 +115,7 @@ export default function StakeWidget() {
   });
 
   const solPrice = solPriceData?.price ?? 0;
-  const minStakeAmount = getMinimumStakeAmount();
+  const minStakeAmount = MINIMUM_STAKE_SOL;
 
   const { data: stakeAccounts } = trpc.stake.poolsByAuthority.useQuery(
     {
@@ -143,38 +182,133 @@ export default function StakeWidget() {
   const prepareMergeStakeTransaction =
     trpc.stake.prepareMergeStakeTransaction.useMutation();
 
-  const sendSignedTransaction = useCallback(
-    async (signedTransaction: Transaction) => {
-      const serializedTransaction = signedTransaction.serialize();
-      const signature = await connection.sendRawTransaction(
-        serializedTransaction,
-        {
-          skipPreflight: false,
-          preflightCommitment: "confirmed",
+  const executePreparedTransaction = useCallback(
+    async (
+      prepare: () => Promise<
+        | {
+            success: true;
+            transaction: string;
+            blockhash: string;
+            lastValidBlockHeight: number;
+          }
+        | { success: false; error: string }
+      >,
+      onSuccess: (explorerUrl: string) => void,
+      fallbackError: string
+    ) => {
+      if (inFlightSessionRef.current === walletSessionKey) {
+        return;
+      }
+
+      if (connected && !signer) {
+        setTransactionStatus({
+          type: "error",
+          message: "Connected wallet account cannot sign transactions.",
+        });
+        return;
+      }
+
+      const session = walletSessionKey;
+      let submittedSignature: string | undefined;
+
+      inFlightSessionRef.current = session;
+      setProcessingSession(session);
+      clearTransactionStatus();
+
+      try {
+        const preparation = await prepare();
+        if (activeSessionRef.current !== session) {
+          return;
         }
-      );
+        if (!preparation.success) {
+          setTransactionStatus({
+            type: "error",
+            message: preparation.error ?? fallbackError,
+          });
+          return;
+        }
 
-      const blockhashInfo =
-        signedTransaction.recentBlockhash &&
-        signedTransaction.lastValidBlockHeight
-          ? {
-              blockhash: signedTransaction.recentBlockhash,
-              lastValidBlockHeight: signedTransaction.lastValidBlockHeight,
-            }
-          : await connection.getLatestBlockhash();
+        const transaction = VersionedTransaction.deserialize(
+          decodeBase64(preparation.transaction)
+        );
+        const signature = await sendTransaction(transaction, connection, {
+          skipPreflight: false,
+          preflightCommitment: "finalized",
+        });
+        submittedSignature = signature;
+        if (activeSessionRef.current !== session) {
+          return;
+        }
 
-      await connection.confirmTransaction(
-        {
-          signature,
-          blockhash: blockhashInfo.blockhash,
-          lastValidBlockHeight: blockhashInfo.lastValidBlockHeight,
-        },
-        "confirmed"
-      );
+        const confirmation = await connection.confirmTransaction(
+          {
+            signature,
+            blockhash: preparation.blockhash as Blockhash,
+            lastValidBlockHeight: preparation.lastValidBlockHeight,
+          },
+          "finalized"
+        );
+        if (activeSessionRef.current !== session) {
+          return;
+        }
+        if (confirmation.value.err) {
+          throw new Error(
+            `Transaction failed on-chain: ${formatTransactionError(confirmation.value.err)}`
+          );
+        }
 
-      return signature;
+        onSuccess(buildExplorerUrl(signature));
+      } catch (error) {
+        if (activeSessionRef.current !== session) {
+          return;
+        }
+        // @solana/web3.js v3 rejects confirmTransaction with raw value.err (not Error) on getSignatureStatus races.
+        const isRawTransactionError =
+          Boolean(submittedSignature) &&
+          !(error instanceof Error) &&
+          (typeof error === "string" ||
+            (typeof error === "object" &&
+              error !== null &&
+              !(typeof Event !== "undefined" && error instanceof Event)));
+
+        const message =
+          submittedSignature &&
+          error instanceof TransactionExpiredBlockheightExceededError
+            ? "Transaction was submitted, but confirmation timed out. Check Solana Explorer before retrying."
+            : error instanceof Error
+              ? error.message
+              : isRawTransactionError
+                ? `Transaction failed on-chain: ${formatTransactionError(error)}`
+                : "Unknown error occurred";
+
+        setTransactionStatus({
+          type: "error",
+          message,
+          link: submittedSignature
+            ? {
+                href: buildExplorerUrl(submittedSignature),
+                label: "View on Solana Explorer",
+              }
+            : undefined,
+        });
+      } finally {
+        if (inFlightSessionRef.current === session) {
+          inFlightSessionRef.current = null;
+        }
+        setProcessingSession((current) =>
+          current === session ? null : current
+        );
+      }
     },
-    [connection]
+    [
+      walletSessionKey,
+      connected,
+      signer,
+      clearTransactionStatus,
+      sendTransaction,
+      connection,
+      buildExplorerUrl,
+    ]
   );
 
   const tabs: Array<{ id: StakeTab; label: string }> = [
@@ -196,8 +330,14 @@ export default function StakeWidget() {
     return Number.isFinite(parsed) ? parsed : 0;
   }, [normalizedAmount]);
 
+  const prevWalletAddressRef = useRef(walletAddress);
   useEffect(() => {
-    if (connected) {
+    const switchedAddress =
+      prevWalletAddressRef.current !== "" &&
+      prevWalletAddressRef.current !== walletAddress;
+    prevWalletAddressRef.current = walletAddress;
+
+    if (connected && !switchedAddress) {
       return;
     }
 
@@ -206,7 +346,7 @@ export default function StakeWidget() {
     setMergeDestination(undefined);
     setUnstakeAccount(undefined);
     clearTransactionStatus();
-  }, [connected, clearTransactionStatus]);
+  }, [connected, walletAddress, clearTransactionStatus]);
 
   // Handle max button click
   const handleMaxClick = async () => {
@@ -234,8 +374,8 @@ export default function StakeWidget() {
 
   // Handle stake operation
   const handleStake = async () => {
-    if (!publicKey || !signTransaction) {
-      setTransactionStatus({ type: "error", message: "Wallet not ready" });
+    if (!connected || !publicKey) {
+      setTransactionStatus({ type: "error", message: "Wallet not connected" });
       return;
     }
 
@@ -263,59 +403,30 @@ export default function StakeWidget() {
       return;
     }
 
-    setIsProcessing(true);
-    clearTransactionStatus();
-
-    try {
-      const preparation = await prepareStakeTransaction.mutateAsync({
-        walletAddress,
-        amount: stakeAmount,
-      });
-
-      if (!preparation.success) {
+    await executePreparedTransaction(
+      () =>
+        prepareStakeTransaction.mutateAsync({
+          walletAddress,
+          amount: stakeAmount,
+          transactionVersion: preferredTransactionVersion,
+        }),
+      (explorerUrl) => {
         setTransactionStatus({
-          type: "error",
-          message: preparation.error ?? "Failed to prepare stake transaction",
+          type: "success",
+          message: "Stake transaction submitted.",
+          link: { href: explorerUrl, label: "View on Solana Explorer" },
         });
-        return;
-      }
-
-      const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
-      );
-      const signedTransaction = await signTransaction(transaction);
-
-      const signature = await sendSignedTransaction(signedTransaction);
-      const explorerUrl = buildExplorerUrl(signature);
-
-      setTransactionStatus({
-        type: "success",
-        message: "Stake transaction submitted.",
-        link: {
-          href: explorerUrl,
-          label: "View on Solana Explorer",
-        },
-      });
-      setAmount("");
-      void invalidateStakeData();
-    } catch (error) {
-      setTransactionStatus({
-        type: "error",
-        message:
-          error instanceof Error ? error.message : "Unknown error occurred",
-      });
-    } finally {
-      setIsProcessing(false);
-    }
+        setAmount("");
+        void invalidateStakeData();
+      },
+      "Failed to prepare stake transaction"
+    );
   };
 
   // Handle deactivate operation
   const handleDeactivate = async () => {
-    if (!connected || !publicKey || !signTransaction) {
-      setTransactionStatus({
-        type: "error",
-        message: "Wallet not connected",
-      });
+    if (!connected || !publicKey) {
+      setTransactionStatus({ type: "error", message: "Wallet not connected" });
       return;
     }
 
@@ -351,64 +462,34 @@ export default function StakeWidget() {
       return;
     }
 
-    setIsProcessing(true);
-    clearTransactionStatus();
-
-    try {
-      const preparation = await prepareDeactivateStakeTransaction.mutateAsync({
-        walletAddress,
-        stakeAccountAddress: unstakeAccount,
-        withdrawAmount: unstakeAmount,
-      });
-
-      if (!preparation.success) {
+    await executePreparedTransaction(
+      () =>
+        prepareDeactivateStakeTransaction.mutateAsync({
+          walletAddress,
+          stakeAccountAddress: unstakeAccount,
+          withdrawAmount: unstakeAmount,
+          transactionVersion: preferredTransactionVersion,
+        }),
+      (explorerUrl) => {
         setTransactionStatus({
-          type: "error",
-          message:
-            preparation.error ?? "Failed to prepare deactivate transaction",
+          type: "success",
+          message: `Successfully deactivated ${formatNumber(unstakeAmount, {
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 9,
+          })} SOL!`,
+          link: { href: explorerUrl, label: "View on Solana Explorer" },
         });
-        return;
-      }
-
-      const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
-      );
-      const signedTransaction = await signTransaction(transaction);
-
-      const signature = await sendSignedTransaction(signedTransaction);
-      const explorerUrl = buildExplorerUrl(signature);
-
-      setTransactionStatus({
-        type: "success",
-        message: `Successfully deactivated ${formatNumber(unstakeAmount, {
-          minimumFractionDigits: 0,
-          maximumFractionDigits: 9,
-        })} SOL!`,
-        link: {
-          href: explorerUrl,
-          label: "View on Solana Explorer",
-        },
-      });
-      setAmount("");
-      void invalidateStakeData({ includeSelectedPool: true });
-    } catch (error) {
-      setTransactionStatus({
-        type: "error",
-        message:
-          error instanceof Error ? error.message : "Unknown error occurred",
-      });
-    } finally {
-      setIsProcessing(false);
-    }
+        setAmount("");
+        void invalidateStakeData({ includeSelectedPool: true });
+      },
+      "Failed to prepare deactivate transaction"
+    );
   };
 
   // Handle withdraw operation
   const handleWithdraw = async () => {
-    if (!connected || !publicKey || !signTransaction) {
-      setTransactionStatus({
-        type: "error",
-        message: "Wallet not connected",
-      });
+    if (!connected || !publicKey) {
+      setTransactionStatus({ type: "error", message: "Wallet not connected" });
       return;
     }
 
@@ -428,63 +509,33 @@ export default function StakeWidget() {
       return;
     }
 
-    setIsProcessing(true);
-    clearTransactionStatus();
-
-    try {
-      const preparation = await prepareWithdrawStakeTransaction.mutateAsync({
-        walletAddress,
-        stakeAccountAddress: unstakeAccount,
-      });
-
-      if (!preparation.success) {
+    await executePreparedTransaction(
+      () =>
+        prepareWithdrawStakeTransaction.mutateAsync({
+          walletAddress,
+          stakeAccountAddress: unstakeAccount,
+          transactionVersion: preferredTransactionVersion,
+        }),
+      (explorerUrl) => {
         setTransactionStatus({
-          type: "error",
-          message:
-            preparation.error ?? "Failed to prepare withdraw transaction",
+          type: "success",
+          message: `Successfully withdrew ${formatNumber(withdrawableAmount, {
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 9,
+          })} SOL!`,
+          link: { href: explorerUrl, label: "View on Solana Explorer" },
         });
-        return;
-      }
-
-      const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
-      );
-      const signedTransaction = await signTransaction(transaction);
-
-      const signature = await sendSignedTransaction(signedTransaction);
-      const explorerUrl = buildExplorerUrl(signature);
-
-      setTransactionStatus({
-        type: "success",
-        message: `Successfully withdrew ${formatNumber(withdrawableAmount, {
-          minimumFractionDigits: 0,
-          maximumFractionDigits: 9,
-        })} SOL!`,
-        link: {
-          href: explorerUrl,
-          label: "View on Solana Explorer",
-        },
-      });
-      setAmount("");
-      void invalidateStakeData({ includeSelectedPool: true });
-    } catch (error) {
-      setTransactionStatus({
-        type: "error",
-        message:
-          error instanceof Error ? error.message : "Unknown error occurred",
-      });
-    } finally {
-      setIsProcessing(false);
-    }
+        setAmount("");
+        void invalidateStakeData({ includeSelectedPool: true });
+      },
+      "Failed to prepare withdraw transaction"
+    );
   };
 
   // Handle merge operation
   const handleMerge = async () => {
-    if (!connected || !publicKey || !signTransaction) {
-      setTransactionStatus({
-        type: "error",
-        message: "Wallet not connected",
-      });
+    if (!connected || !publicKey) {
+      setTransactionStatus({ type: "error", message: "Wallet not connected" });
       return;
     }
 
@@ -496,53 +547,27 @@ export default function StakeWidget() {
       return;
     }
 
-    setIsProcessing(true);
-    clearTransactionStatus();
-
-    try {
-      const preparation = await prepareMergeStakeTransaction.mutateAsync({
-        walletAddress,
-        sourceStakeAddress: mergeSource,
-        destinationStakeAddress: mergeDestination,
-      });
-
-      if (!preparation.success) {
+    await executePreparedTransaction(
+      () =>
+        prepareMergeStakeTransaction.mutateAsync({
+          walletAddress,
+          sourceStakeAddress: mergeSource,
+          destinationStakeAddress: mergeDestination,
+          transactionVersion: preferredTransactionVersion,
+        }),
+      (explorerUrl) => {
         setTransactionStatus({
-          type: "error",
-          message: preparation.error ?? "Failed to prepare merge transaction",
+          type: "success",
+          message: "Successfully merged stake accounts",
+          link: { href: explorerUrl, label: "View on Solana Explorer" },
         });
-        return;
-      }
-
-      const transaction = Transaction.from(
-        Buffer.from(preparation.transaction, "base64")
-      );
-      const signedTransaction = await signTransaction(transaction);
-
-      const signature = await sendSignedTransaction(signedTransaction);
-      const explorerUrl = buildExplorerUrl(signature);
-
-      setTransactionStatus({
-        type: "success",
-        message: "Successfully merged stake accounts",
-        link: {
-          href: explorerUrl,
-          label: "View on Solana Explorer",
-        },
-      });
-      setAmount("");
-      setMergeSource(undefined);
-      setMergeDestination(undefined);
-      void invalidateStakeData();
-    } catch (error) {
-      setTransactionStatus({
-        type: "error",
-        message:
-          error instanceof Error ? error.message : "Unknown error occurred",
-      });
-    } finally {
-      setIsProcessing(false);
-    }
+        setAmount("");
+        setMergeSource(undefined);
+        setMergeDestination(undefined);
+        void invalidateStakeData();
+      },
+      "Failed to prepare merge transaction"
+    );
   };
 
   const canStakeAction =
@@ -616,10 +641,11 @@ export default function StakeWidget() {
     }, 5000);
 
     return () => clearTimeout(timer);
-  }, [transactionStatus, clearTransactionStatus]);
+  }, [transactionStatus.type, transactionStatus.message, clearTransactionStatus]);
 
   useEffect(() => {
     if (mergeSource && mergeDestination && mergeSource === mergeDestination) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- tracked in #39
       setMergeDestination(undefined);
     }
   }, [mergeSource, mergeDestination]);
@@ -630,6 +656,7 @@ export default function StakeWidget() {
     }
 
     if (withdrawableAmount > 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- tracked in #39
       setAmount(formatAmountInput(withdrawableAmount, 9));
     }
   }, [unstakeAccount, withdrawableAmount]);

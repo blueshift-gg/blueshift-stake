@@ -1,5 +1,3 @@
-import { LAMPORTS_PER_SOL } from "@solana/web3.js";
-
 const DEFAULT_LOCALE = "en-US";
 
 // Shared formatter used whenever we only need grouped integer output.
@@ -55,16 +53,30 @@ export const formatSol = (
   });
 };
 
-// Converts lamports to SOL and applies the SOL formatter.
-export const formatLamports = (
-  lamports: number,
-  decimals: number = 4,
-  options: Intl.NumberFormatOptions = {}
-): string => {
-  const numeric = Number.isFinite(lamports) ? lamports : 0;
-  const solValue = numeric / LAMPORTS_PER_SOL;
+// Formats an estimated leader-slot wait time in milliseconds for compact UI display.
+export const formatSlotDurationEstimate = (ms: number): string => {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "Now";
+  }
 
-  return formatSol(solValue, decimals, options);
+  if (ms < 1_000) {
+    return "< 1s";
+  }
+
+  const totalSeconds = Math.round(ms / 1_000);
+  if (totalSeconds < 60) {
+    return `~${totalSeconds}s`;
+  }
+
+  if (totalSeconds < 3_600) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return seconds > 0 ? `~${minutes}m ${seconds}s` : `~${minutes}m`;
+  }
+
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  return minutes > 0 ? `~${hours}h ${minutes}m` : `~${hours}h`;
 };
 
 // Formats a numeric value as a percentage string with clamped precision.

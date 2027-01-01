@@ -4,8 +4,7 @@ import DecryptedText from "../HeadingReveal/DecryptText";
 import { motion } from "motion/react";
 import { anticipate } from "motion";
 import Icon from "../Icon/Icon";
-import { useWallet } from "@solana/wallet-adapter-react";
-import { useWalletModal } from "@solana/wallet-adapter-react-ui";
+import { useWallet, useWalletModal } from "@solana/wallet-adapter";
 import classNames from "classnames";
 
 interface WalletButtonProps {

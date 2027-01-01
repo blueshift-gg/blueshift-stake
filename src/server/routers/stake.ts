@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { createTRPCRouter, publicProcedure } from "../trpc";
-import { serverStakingService } from "@/server/services/stakingService";
+import {
+  STAKING_TRANSACTION_VERSIONS,
+  serverStakingService,
+} from "@/server/services/stakingService";
+
+const transactionVersionSchema = z.enum(STAKING_TRANSACTION_VERSIONS).optional();
 
 export const stakeRouter = createTRPCRouter({
   balance: publicProcedure
@@ -66,6 +71,7 @@ export const stakeRouter = createTRPCRouter({
       z.object({
         walletAddress: z.string().min(32),
         amount: z.number().positive(),
+        transactionVersion: transactionVersionSchema,
       })
     )
     .mutation(async ({ input }) => {
@@ -77,6 +83,7 @@ export const stakeRouter = createTRPCRouter({
         walletAddress: z.string().min(32),
         stakeAccountAddress: z.string().min(32),
         withdrawAmount: z.number().positive(),
+        transactionVersion: transactionVersionSchema,
       })
     )
     .mutation(async ({ input }) => {
@@ -87,6 +94,7 @@ export const stakeRouter = createTRPCRouter({
       z.object({
         walletAddress: z.string().min(32),
         stakeAccountAddress: z.string().min(32),
+        transactionVersion: transactionVersionSchema,
       })
     )
     .mutation(async ({ input }) => {
@@ -98,6 +106,7 @@ export const stakeRouter = createTRPCRouter({
         walletAddress: z.string().min(32),
         sourceStakeAddress: z.string().min(32),
         destinationStakeAddress: z.string().min(32),
+        transactionVersion: transactionVersionSchema,
       })
     )
     .mutation(async ({ input }) => {

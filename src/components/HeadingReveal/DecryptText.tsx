@@ -71,6 +71,7 @@ export default function DecryptedText({
     };
 
     if (isHovering) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- tracked in #39
       setIsExiting(false);
       setIsScrambling(true);
       interval = setInterval(() => {
